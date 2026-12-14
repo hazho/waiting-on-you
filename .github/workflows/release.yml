@@ -3,6 +3,11 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:  # build an existing tag again and publish it to the stores (not to the GitHub release)
+    inputs:
+      tag:
+        description: "Existing tag, e.g. v0.1.0"
+        required: true
 
 permissions:
   contents: read
@@ -14,6 +19,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -22,8 +29,10 @@ jobs:
           node-version: "22"
       - name: Tag, core and extension versions agree
         id: version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          tag="${GITHUB_REF_NAME#v}"
+          tag="${TAG#v}"
           core=$(python -c "import sys; sys.path.insert(0, 'src'); import waiting_on_you as w; print(w.__version__)")
           ext=$(node -p "require('./vscode/package.json').version")
           echo "tag=$tag core=$core extension=$ext"
@@ -49,6 +58,7 @@ jobs:
 
   github-release:
     needs: build
+    if: github.event_name == 'push'  # a manual run never replaces the files of an existing release
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -79,6 +89,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/python/
+          skip-existing: true
 
   extension-stores:
     needs: build
@@ -97,8 +108,9 @@ jobs:
       - name: Open VSX
         if: env.OVSX_PAT != ''
         run: |
-          npx --yes ovsx@0.10.1 create-namespace hazho -p "$OVSX_PAT" || true
-          npx --yes ovsx@0.10.1 publish dist/vsix/*.vsix -p "$OVSX_PAT"
+          # ovsx 1.2+ sends the token in an Authorization header; 0.10.x sent it as a URL parameter, which the registry refuses
+          npx --yes ovsx@1.4.0 create-namespace hazho -p "$OVSX_PAT" || true  # fails harmlessly when it exists
+          npx --yes ovsx@1.4.0 publish dist/vsix/*.vsix -p "$OVSX_PAT"
       - name: VS Code Marketplace
         if: env.VSCE_PAT != ''
         run: npx --yes @vscode/vsce@3.2.1 publish --packagePath dist/vsix/*.vsix -p "$VSCE_PAT"
