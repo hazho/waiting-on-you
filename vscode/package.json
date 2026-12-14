@@ -1,0 +1,124 @@
+{
+  "name": "waiting-on-you",
+  "displayName": "Waiting On You",
+  "description": "What your AI coding agents (Claude Code, Codex) wait on you for, in which session, of which project. One list, always on screen.",
+  "version": "0.1.0",
+  "publisher": "hazho",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "homepage": "https://github.com/hazho/waiting-on-you#readme",
+  "repository": { "type": "git", "url": "https://github.com/hazho/waiting-on-you.git" },
+  "bugs": { "url": "https://github.com/hazho/waiting-on-you/issues" },
+  "galleryBanner": { "color": "#1E2A4A", "theme": "dark" },
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["AI", "Other"],
+  "keywords": ["claude code", "codex", "ai agents", "coding agents", "inbox", "notifications", "permission", "human in the loop"],
+  "extensionKind": ["ui", "workspace"],
+  "main": "./extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        { "id": "waitingOnYou", "title": "Waiting On You", "icon": "media/activity.svg" }
+      ]
+    },
+    "views": {
+      "waitingOnYou": [
+        { "id": "waitingOnYou.needs", "name": "Waiting on you" },
+        { "id": "waitingOnYou.docs", "name": "Project docs", "visibility": "collapsed" }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "waitingOnYou.needs",
+        "contents": "No agent sessions recorded yet.\nConnect your coding agent once. Then each session shows here when it waits on you: a permission prompt, a question, a decision.\n[Connect Claude Code](command:waitingOnYou.connectClaude)\n[Connect Codex](command:waitingOnYou.connectCodex)\nThe hooks need Python 3.9 or later. Everything stays on this computer. [Read more](https://github.com/hazho/waiting-on-you#readme)"
+      },
+      {
+        "view": "waitingOnYou.docs",
+        "contents": "Pin a project's notes here (plans, reports, findings), newest first.\nIn a terminal: waiting-on-you project add NAME ROOT --doc \"Plans=docs/plans/*.md\"\n[Read more](https://github.com/hazho/waiting-on-you#projects)"
+      }
+    ],
+    "commands": [
+      { "command": "waitingOnYou.refresh", "title": "Refresh", "category": "Waiting On You", "icon": "$(refresh)" },
+      { "command": "waitingOnYou.focus", "title": "Show what waits on you", "category": "Waiting On You", "icon": "$(bell)" },
+      { "command": "waitingOnYou.connectClaude", "title": "Connect Claude Code (add the hooks)", "category": "Waiting On You" },
+      { "command": "waitingOnYou.connectCodex", "title": "Connect Codex (add the hooks)", "category": "Waiting On You" },
+      { "command": "waitingOnYou.openStore", "title": "Open the store folder", "category": "Waiting On You" },
+      { "command": "waitingOnYou.refreshDocs", "title": "Refresh docs", "category": "Waiting On You", "icon": "$(refresh)" },
+      { "command": "waitingOnYou.showSession", "title": "Show session", "category": "Waiting On You" },
+      { "command": "waitingOnYou.showItem", "title": "Show need", "category": "Waiting On You" },
+      { "command": "waitingOnYou.openSession", "title": "Open session", "category": "Waiting On You", "icon": "$(link-external)" },
+      { "command": "waitingOnYou.copySessionId", "title": "Copy resume command", "category": "Waiting On You" },
+      { "command": "waitingOnYou.reply", "title": "Reply in its session", "category": "Waiting On You", "icon": "$(reply)" },
+      { "command": "waitingOnYou.done", "title": "Done", "category": "Waiting On You", "icon": "$(check)" },
+      { "command": "waitingOnYou.doneWithNote", "title": "Done, with a note...", "category": "Waiting On You" },
+      { "command": "waitingOnYou.dismiss", "title": "Dismiss (no longer needed)", "category": "Waiting On You" },
+      { "command": "waitingOnYou.openRef", "title": "Open link", "category": "Waiting On You", "icon": "$(link)" },
+      { "command": "waitingOnYou.copyKey", "title": "Copy id or key", "category": "Waiting On You" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "waitingOnYou.refresh", "when": "view == waitingOnYou.needs", "group": "navigation" },
+        { "command": "waitingOnYou.connectClaude", "when": "view == waitingOnYou.needs", "group": "2_connect@1" },
+        { "command": "waitingOnYou.connectCodex", "when": "view == waitingOnYou.needs", "group": "2_connect@2" },
+        { "command": "waitingOnYou.openStore", "when": "view == waitingOnYou.needs", "group": "3_store" },
+        { "command": "waitingOnYou.refreshDocs", "when": "view == waitingOnYou.docs", "group": "navigation" }
+      ],
+      "view/item/context": [
+        { "command": "waitingOnYou.openSession", "when": "view == waitingOnYou.needs && viewItem == session", "group": "inline" },
+        { "command": "waitingOnYou.openSession", "when": "view == waitingOnYou.needs && viewItem == session", "group": "1_open@1" },
+        { "command": "waitingOnYou.copySessionId", "when": "view == waitingOnYou.needs && viewItem == session", "group": "1_open@2" },
+        { "command": "waitingOnYou.reply", "when": "view == waitingOnYou.needs && viewItem =~ /^item/", "group": "inline@1" },
+        { "command": "waitingOnYou.done", "when": "view == waitingOnYou.needs && viewItem =~ /^item/", "group": "inline@2" },
+        { "command": "waitingOnYou.reply", "when": "view == waitingOnYou.needs && viewItem =~ /^item/", "group": "1_act@1" },
+        { "command": "waitingOnYou.openRef", "when": "view == waitingOnYou.needs && viewItem == item-refs", "group": "1_act@2" },
+        { "command": "waitingOnYou.done", "when": "view == waitingOnYou.needs && viewItem =~ /^item/", "group": "2_resolve@1" },
+        { "command": "waitingOnYou.doneWithNote", "when": "view == waitingOnYou.needs && viewItem =~ /^item/", "group": "2_resolve@2" },
+        { "command": "waitingOnYou.dismiss", "when": "view == waitingOnYou.needs && viewItem =~ /^item/", "group": "2_resolve@3" },
+        { "command": "waitingOnYou.copyKey", "when": "view == waitingOnYou.needs && viewItem =~ /^item/", "group": "3_copy@1" }
+      ],
+      "commandPalette": [
+        { "command": "waitingOnYou.showSession", "when": "false" },
+        { "command": "waitingOnYou.showItem", "when": "false" },
+        { "command": "waitingOnYou.openSession", "when": "false" },
+        { "command": "waitingOnYou.copySessionId", "when": "false" },
+        { "command": "waitingOnYou.reply", "when": "false" },
+        { "command": "waitingOnYou.done", "when": "false" },
+        { "command": "waitingOnYou.doneWithNote", "when": "false" },
+        { "command": "waitingOnYou.dismiss", "when": "false" },
+        { "command": "waitingOnYou.openRef", "when": "false" },
+        { "command": "waitingOnYou.copyKey", "when": "false" }
+      ]
+    },
+    "configuration": {
+      "title": "Waiting On You",
+      "properties": {
+        "waitingOnYou.home": {
+          "type": "string",
+          "default": "",
+          "description": "The store folder. Empty: $WAITING_ON_YOU_HOME, else ~/.waiting-on-you."
+        },
+        "waitingOnYou.python": {
+          "type": "string",
+          "default": "",
+          "description": "Python 3.9+ used to connect the agent hooks. Empty: py -3, python or python3 from PATH."
+        },
+        "waitingOnYou.idleHours": {
+          "type": "number",
+          "default": 12,
+          "description": "Show a session that ended its turn (idle) for this many hours. Idle sessions do not count as waiting."
+        },
+        "waitingOnYou.statusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show 'N waiting' in the status bar when something waits on you."
+        },
+        "waitingOnYou.notify": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a notice in the focused window when a new need or a permission prompt appears."
+        }
+      }
+    }
+  }
+}

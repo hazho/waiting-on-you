@@ -1,0 +1,126 @@
+# Waiting On You
+
+**What your AI coding agents wait on you for, in which session, of which project.**
+
+You run several agent sessions: one per window, worktree or project. Each one stops now and then for you: a permission prompt, a question, a decision, a key only you have. Those stops get buried in long chats, and you end up asking each agent "what do you need from me?".
+
+Waiting On You keeps them in one list that is always on screen.
+
+```
+WAITING ON YOU                                         (badge 4)
+v Shop                                                  3
+  v wt-checkout: fix the refund bug      needs permission 1m
+        Bash: npm run migrate -- --prod
+  v main: plan the release                         idle 4m
+        approval  Ship 2.3 today, or wait for the fix?
+        action    Add the new Stripe key to the staging vault
+v Blog                                                  1
+  v main: draft the launch post             idle 12m · Codex
+        review    Read the draft in posts/launch.md
+
+Status bar, every window:   (bell) 4 waiting
+```
+
+- **Works with** Claude Code and Codex (hooks), and with any agent that can run a shell command.
+- **Shows in** VS Code and its forks (Cursor, Windsurf, VSCodium, ...), any terminal (`waiting-on-you watch`), and any editor (`INBOX.md`).
+- **Stays on your computer.** No server, no account, no network calls. The store is a folder of small JSON files.
+- **No dependencies.** One Python file (standard library, Python 3.9+) and a plain-JavaScript extension.
+
+## How it knows
+
+Two feeders fill one store (`~/.waiting-on-you`):
+
+1. **Hooks, with no work by the agent.** Claude Code and Codex call the hook at each session event. It records the session's state (working, idle, waiting on a permission prompt, closed), its first prompt as a title, and its last message.
+2. **Explicit needs, from the agent.** When an agent needs something only you can give, it runs `waiting-on-you add`. The need stays until you or the agent mark it done, across turns and sessions.
+
+**What counts as waiting on you:** open needs, and sessions on a permission prompt. A session that only ended its turn shows as idle for 12 hours, but does not count.
+
+## Install
+
+### VS Code (and Cursor, Windsurf, VSCodium)
+
+1. Install **Waiting On You** from the Extensions view: VS Code Marketplace, or Open VSX for the forks. Or download the `.vsix` from the [latest release](https://github.com/hazho/waiting-on-you/releases) and run `code --install-extension waiting-on-you-<version>.vsix`.
+2. Open the **Waiting On You** view in the activity bar and click **Connect Claude Code** or **Connect Codex**. This adds the hooks once, for all projects. It needs Python 3.9 or later.
+
+### Terminal only (any IDE, or none)
+
+```sh
+pipx install waiting-on-you        # or: uv tool install waiting-on-you
+# until the PyPI release:  pipx install git+https://github.com/hazho/waiting-on-you
+waiting-on-you setup claude-code   # and/or: waiting-on-you setup codex
+waiting-on-you watch               # keep it open in a terminal pane
+```
+
+`woy` is a short name for the same command.
+
+No pipx? The whole tool is one file: download [`src/waiting_on_you.py`](src/waiting_on_you.py) and run `python3 waiting_on_you.py setup claude-code`.
+
+### What `setup` changes
+
+It adds one hook command to each event in `~/.claude/settings.json` (Claude Code: SessionStart, UserPromptSubmit, Stop, Notification, SessionEnd) or `~/.codex/hooks.json` (Codex: the same, with PermissionRequest and Interrupt in place of Notification). It keeps your other settings and hooks, and saves a copy of the old file next to it. `--dry-run` shows the change; `--remove` takes it out again. Codex asks you to review and trust new hooks once before they run.
+
+The hooks run a copy of the core at `~/.waiting-on-you/bin/waiting_on_you.py`. A hook always exits 0 and never blocks a session; errors go to `~/.waiting-on-you/hook-errors.log`. `waiting-on-you doctor` checks the setup.
+
+## Tell your agent
+
+Paste this into your `CLAUDE.md` or `AGENTS.md` (also in [docs/AGENTS-snippet.md](docs/AGENTS-snippet.md)):
+
+```markdown
+## Waiting On You
+When you need something only the user can give (a decision, a yes, an answer,
+a key or a login, a review), record it, then go on with other work:
+
+    waiting-on-you add --kind <decision|approval|answer|action|review> \
+      --title "<one line: what the user must do>" --key <stable-key> \
+      [--ref <URL, #issue or file:line>] [--detail @notes.md]
+
+Use the same --key to update it later. When the user answers, or it is no
+longer needed: `waiting-on-you done <key> --note "<the answer>"`
+(or `waiting-on-you dismiss <key>`).
+```
+
+The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` knows which session asks. Without it, `add` takes the most likely open session in the same folder.
+
+## Use
+
+| Command | What it does |
+|---|---|
+| `list [--all] [--json]` | the tree: projects, sessions, needs |
+| `watch [--bell]` | the same tree, redrawn when something changes |
+| `count` | the number waiting on you (for a prompt or a status bar) |
+| `add --kind K --title T [--key] [--ref] [--detail]` | add a need, or update the open one with the same key |
+| `done KEY [--note]` / `dismiss KEY` / `reopen KEY` | resolve a need, or bring it back |
+| `open SESSION [--print]` | resume a session in its folder (`claude --resume` / `codex resume`); a unique start of the id is enough |
+| `label TEXT` | name the current session |
+| `md [--out FILE]` | write the tree as Markdown (`~/.waiting-on-you/INBOX.md`) |
+| `project add NAME ROOT [--doc] [--link]` | group sessions under a project (see below) |
+| `setup claude-code\|codex [--remove] [--dry-run]` | connect an agent tool |
+| `doctor` | check the store, the hook script and each tool's hooks |
+
+In VS Code: click a session to read its last message; the open icon opens it in Claude Code; **Reply** opens it with "Re ..." typed in; **Done**, **Dismiss** and **Undo** on each need. Codex sessions get their `codex resume` command copied.
+
+## Projects
+
+Without a project, each session's folder is its own project. To group the sessions of one repository and its worktrees, and to give the views links and docs:
+
+```sh
+waiting-on-you project add Shop ~/code/shop \
+  --doc "Plans=docs/plans/*.md" --doc "Notes=notes/**/*.md" \
+  --link '^#(\d+)$=>https://github.com/me/shop/issues/$1'
+```
+
+- A session in `~/code/shop/wt-checkout` then shows under **Shop** with the label `wt-checkout`.
+- A need with `--ref "#42"` gets a link to issue 42.
+- The **Project docs** view in VS Code lists the newest files of each doc group.
+
+## Privacy
+
+Everything stays in `~/.waiting-on-you` on your computer. The store keeps the first 1,000 characters of each session's last prompt and the first 4,000 of its last message, so you can read them in the view. Nothing is sent anywhere. Delete the folder to remove it all.
+
+## For tool builders
+
+The store format is small and documented: [docs/SPEC.md](docs/SPEC.md). A viewer for another editor (JetBrains, Neovim, Zed, a menu bar app) needs only to read those files. Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE): free to use, change and share.

@@ -1,0 +1,9 @@
+dist/
+build/
+*.egg-info/
+__pycache__/
+*.pyc
+# staged by scripts/build_vsix.py from the repo root
+vscode/python/
+vscode/LICENSE
+vscode/CHANGELOG.md

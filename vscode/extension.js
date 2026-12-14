@@ -1,0 +1,501 @@
+'use strict';
+// Waiting On You for VS Code: what your AI coding agents wait on you for, in which session, of which project.
+//
+// Plain JavaScript, no dependencies, no build step. It reads the store that waiting_on_you.py and the
+// agent hooks write (default ~/.waiting-on-you). The store rules live in model.js (shared with the tests).
+// Writes (Done, Dismiss, Undo) move item files, as the CLI does: nothing is deleted.
+
+const vscode = require('vscode');
+const fs = require('fs');
+const path = require('path');
+const { execFile } = require('child_process');
+const m = require('./model');
+
+const KIND_ICON = { decision: 'question', approval: 'pass', answer: 'comment', action: 'tools', review: 'eye' };
+const KIND_HELP = {
+  decision: 'choose between options',
+  approval: 'say yes or no',
+  answer: 'answer a question',
+  action: 'do a step only you can do (a key, a login, a click)',
+  review: 'read a change or a document',
+};
+const STATE_ICON = { permission: 'warning', waiting: 'comment-discussion', working: 'sync', closed: 'circle-slash', none: 'inbox' };
+const STATE_TEXT = { permission: 'needs permission', waiting: 'idle', working: 'working', closed: 'closed', none: '' };
+const TOOL_TEXT = { 'claude-code': 'Claude Code', codex: 'Codex' };
+const RESUME = { 'claude-code': (id) => `claude --resume ${id}`, codex: (id) => `codex resume ${id}` };
+const SCHEME = 'waiting-on-you';
+const WIN = process.platform === 'win32';
+const REPO = 'https://github.com/hazho/waiting-on-you';
+
+function setting(name, fallback) {
+  const v = vscode.workspace.getConfiguration('waitingOnYou').get(name);
+  return v === undefined || v === null || v === '' ? fallback : v;
+}
+function storeHome() { return setting('home', m.defaultHome()); }
+function sessionTitle(s) { return `${s.label || '?'}${s.title ? `: ${s.title}` : ''}`; }
+function toolOf(s) { return s.tool || 'claude-code'; }
+
+// ------------------------------------------------------------------ tree: waiting on you
+
+function sessionTooltip(s, state) {
+  const md = new vscode.MarkdownString(undefined, true);
+  md.appendMarkdown(`**${sessionTitle(s)}**\n\n`);
+  md.appendMarkdown(`$(${STATE_ICON[state] || 'circle-outline'}) ${STATE_TEXT[state] || state} since ${m.age(s.since)} · ${TOOL_TEXT[toolOf(s)] || toolOf(s)} · ${s.project || '?'} · \`${m.cleanPath(s.cwd || '')}\`\n\n`);
+  if (state === 'permission' && s.permission) md.appendMarkdown(`**Permission:** ${s.permission}\n\n`);
+  if (s.last_message) md.appendMarkdown(`---\n\n${s.last_message.slice(0, 1500)}${s.last_message.length > 1500 ? ' ...' : ''}`);
+  return md;
+}
+
+function itemTooltip(it) {
+  const md = new vscode.MarkdownString(undefined, true);
+  md.appendMarkdown(`**${it.title}**\n\n*${it.kind}*: ${KIND_HELP[it.kind] || ''} · added ${m.age(it.created)} ago by ${it.by || 'agent'}`);
+  if (it.refs && it.refs.length) md.appendMarkdown(` · ${it.refs.join(', ')}`);
+  if (it.detail) md.appendMarkdown(`\n\n---\n\n${it.detail.slice(0, 1500)}`);
+  return md;
+}
+
+function projectNode(p) {
+  const ti = new vscode.TreeItem(p.name, vscode.TreeItemCollapsibleState.Expanded);
+  ti.id = `project:${p.name}`;
+  ti.description = p.count ? `${p.count} waiting` : '';
+  ti.tooltip = m.cleanPath(p.root);
+  ti.iconPath = new vscode.ThemeIcon('root-folder');
+  ti.contextValue = 'project';
+  return { kind: 'project', p, treeItem: ti };
+}
+
+function sessionNode(p, e) {
+  const s = e.session;
+  const ti = new vscode.TreeItem(sessionTitle(s),
+    e.items.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
+  ti.id = `session:${s.id || `none:${p.name}`}`;
+  const tool = s.id && toolOf(s) !== 'claude-code' ? ` · ${TOOL_TEXT[toolOf(s)] || toolOf(s)}` : '';
+  ti.description = e.state === 'none' ? '' : `${STATE_TEXT[e.state] || e.state} ${m.age(s.since)}${tool}`;
+  ti.iconPath = new vscode.ThemeIcon(STATE_ICON[e.state] || 'circle-outline',
+    e.state === 'permission' ? new vscode.ThemeColor('list.warningForeground') : undefined);
+  ti.contextValue = s.id ? 'session' : 'orphan';
+  const node = { kind: 'session', p, e, treeItem: ti };
+  if (s.id) {
+    ti.tooltip = sessionTooltip(s, e.state);
+    ti.command = { command: 'waitingOnYou.showSession', title: 'Show session', arguments: [node] };
+  }
+  return node;
+}
+
+function itemNode(p, e, it) {
+  const ti = new vscode.TreeItem(it.title || '(no title)', vscode.TreeItemCollapsibleState.None);
+  ti.id = `item:${it.id}`;
+  ti.description = `${it.kind} · ${m.age(it.created)}`;
+  ti.iconPath = new vscode.ThemeIcon(KIND_ICON[it.kind] || 'circle-outline');
+  ti.contextValue = it.refs && it.refs.length ? 'item-refs' : 'item';
+  ti.tooltip = itemTooltip(it);
+  const node = { kind: 'item', p, e, it, treeItem: ti };
+  ti.command = { command: 'waitingOnYou.showItem', title: 'Show need', arguments: [node] };
+  return node;
+}
+
+class NeedsProvider {
+  constructor(state) {
+    this.state = state;
+    this.emitter = new vscode.EventEmitter();
+    this.onDidChangeTreeData = this.emitter.event;
+  }
+  fire() { this.emitter.fire(undefined); }
+  getTreeItem(node) { return node.treeItem; }
+  getChildren(node) {
+    const view = this.state.view;
+    if (!view || !view.known) return []; // nothing recorded yet: the welcome text shows
+    if (!node) {
+      if (!view.projects.length) {
+        const ti = new vscode.TreeItem('Nothing waits on you');
+        ti.iconPath = new vscode.ThemeIcon('check');
+        return [{ kind: 'empty', treeItem: ti }];
+      }
+      return view.projects.map(projectNode);
+    }
+    if (node.kind === 'project') return node.p.sessions.map((e) => sessionNode(node.p, e));
+    if (node.kind === 'session') return node.e.items.map((it) => itemNode(node.p, node.e, it));
+    return [];
+  }
+}
+
+// ------------------------------------------------------------------ tree: project docs
+
+class DocsProvider {
+  constructor() {
+    this.emitter = new vscode.EventEmitter();
+    this.onDidChangeTreeData = this.emitter.event;
+  }
+  fire() { this.emitter.fire(undefined); }
+  getTreeItem(node) { return node.treeItem; }
+  getChildren(node) {
+    if (!node) {
+      const cfg = m.readJson(path.join(storeHome(), 'config.json')) || {};
+      const confs = (cfg.projects || []).filter((p) => p.docs && Object.keys(p.docs).length);
+      if (!confs.length) return [];
+      return confs.map((conf) => {
+        const ti = new vscode.TreeItem(conf.name, vscode.TreeItemCollapsibleState.Expanded);
+        ti.id = `docs:${conf.name}`;
+        ti.iconPath = new vscode.ThemeIcon('root-folder');
+        ti.tooltip = m.cleanPath(conf.root);
+        return { kind: 'dproject', conf, treeItem: ti };
+      });
+    }
+    if (node.kind === 'dproject') {
+      return Object.entries(node.conf.docs).map(([label, glob]) => {
+        const ti = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Collapsed);
+        ti.id = `docs:${node.conf.name}:${label}`;
+        ti.description = glob;
+        ti.iconPath = new vscode.ThemeIcon('folder-library');
+        return { kind: 'dgroup', conf: node.conf, glob, treeItem: ti };
+      });
+    }
+    if (node.kind === 'dgroup') {
+      return m.listDocs(node.conf.root, node.glob).map((f) => {
+        const uri = vscode.Uri.file(path.join(node.conf.root, f.rel));
+        const ti = new vscode.TreeItem(uri, vscode.TreeItemCollapsibleState.None);
+        ti.label = path.basename(f.rel);
+        const dir = path.dirname(f.rel);
+        ti.description = `${m.age(new Date(f.mtime).toISOString())}${dir && dir !== '.' ? ` · ${dir}` : ''}`;
+        ti.command = { command: 'vscode.open', title: 'Open', arguments: [uri] };
+        return { kind: 'doc', treeItem: ti };
+      });
+    }
+    return [];
+  }
+}
+
+// ------------------------------------------------------------------ read-only previews (session, need)
+
+function findConf(name) {
+  const cfg = m.readJson(path.join(storeHome(), 'config.json')) || {};
+  return (cfg.projects || []).find((p) => p.name === name);
+}
+
+function sessionMarkdown(id) {
+  const home = storeHome();
+  const s = m.readJson(path.join(home, 'sessions', `${m.safeName(id)}.json`));
+  if (!s) return `# Session ${id}\n\nNo session file.`;
+  const state = m.effectiveState(s);
+  const items = m.readDir(path.join(home, 'items', 'open')).filter((it) => it.session === s.id);
+  const resume = RESUME[toolOf(s)];
+  const lines = [
+    `# ${sessionTitle(s)}`,
+    '',
+    `**${STATE_TEXT[state] || state}** since ${m.age(s.since)} (${s.since || '?'}) · ${TOOL_TEXT[toolOf(s)] || toolOf(s)} · project **${s.project || '?'}** · folder \`${m.cleanPath(s.cwd || '')}\``,
+    '',
+    `Session \`${s.id}\` · started ${s.started || '?'}${resume ? ` · in a terminal: \`${resume(s.id)}\`` : ''}`,
+  ];
+  if (state === 'permission' && s.permission) lines.push('', `**Waiting on a permission prompt:** ${s.permission}`);
+  if (items.length) {
+    lines.push('', `## Waiting on you (${items.length})`, '');
+    for (const it of items) lines.push(`- **${it.kind}** ${it.title}${it.refs && it.refs.length ? ` (${it.refs.join(', ')})` : ''}`);
+  }
+  if (s.last_message) lines.push('', '## Last message', '', s.last_message);
+  if (s.last_prompt) lines.push('', '## Last prompt', '', '```text', s.last_prompt, '```');
+  return lines.join('\n');
+}
+
+function itemMarkdown(id) {
+  const home = storeHome();
+  const it = m.readJson(path.join(home, 'items', 'open', `${m.safeName(id)}.json`))
+    || m.readJson(path.join(home, 'items', 'resolved', `${m.safeName(id)}.json`));
+  if (!it) return `# Need ${id}\n\nNo item file.`;
+  const s = it.session ? m.readJson(path.join(home, 'sessions', `${m.safeName(it.session)}.json`)) : null;
+  const conf = findConf(it.project);
+  const refs = (it.refs || []).map((r) => { const u = m.resolveLink(r, conf); return u ? `[${r}](${u})` : `\`${r}\``; });
+  const lines = [
+    `# ${it.title}`,
+    '',
+    `**${it.kind}**: ${KIND_HELP[it.kind] || ''} · status **${it.status || 'open'}** · project **${it.project || '?'}** · session ${s ? `**${sessionTitle(s)}**` : '(none)'}`,
+    '',
+    `Added ${it.created || '?'} by ${it.by || 'agent'} · updated ${it.updated || '?'} · id \`${it.id}\`${it.key ? ` · key \`${it.key}\`` : ''}`,
+  ];
+  if (refs.length) lines.push('', `Links: ${refs.join(', ')}`);
+  if (it.note) lines.push('', `**Note:** ${it.note}`);
+  if (it.detail) lines.push('', '## Detail', '', it.detail);
+  if (it.history && it.history.length) {
+    lines.push('', '## History', '');
+    for (const h of it.history) lines.push(`- ${h.at}: ${h.what}`);
+  }
+  return lines.join('\n');
+}
+
+class PreviewProvider {
+  constructor() {
+    this.emitter = new vscode.EventEmitter();
+    this.onDidChange = this.emitter.event;
+    this.open = new Set();
+  }
+  provideTextDocumentContent(uri) {
+    this.open.add(uri.toString());
+    const [, type, file] = uri.path.split('/');
+    const id = decodeURIComponent((file || '').replace(/\.md$/, ''));
+    return type === 'session' ? sessionMarkdown(id) : itemMarkdown(id);
+  }
+  fire() { for (const u of this.open) this.emitter.fire(vscode.Uri.parse(u)); }
+}
+
+async function showPreview(type, id) {
+  const uri = vscode.Uri.parse(`${SCHEME}:/${type}/${encodeURIComponent(id)}.md`);
+  try {
+    await vscode.commands.executeCommand('markdown.showPreview', uri);
+  } catch {
+    const doc = await vscode.workspace.openTextDocument(uri);
+    await vscode.window.showTextDocument(doc, { preview: true });
+  }
+}
+
+// ------------------------------------------------------------------ actions
+
+async function copyResume(s) {
+  const resume = RESUME[toolOf(s)];
+  const text = resume ? resume(s.id) : s.id;
+  await vscode.env.clipboard.writeText(text);
+  vscode.window.showInformationMessage(`Waiting On You: copied "${text}". Run it in a terminal in ${m.cleanPath(s.cwd || '')}.`);
+}
+
+async function openSession(s, prompt) {
+  if (!s || !s.id) return;
+  if (toolOf(s) !== 'claude-code') { await copyResume(s); return; }
+  const run = async () => {
+    try {
+      // Claude Code's own command (internal; an update can change it): opens the session, with text typed in.
+      await vscode.commands.executeCommand('claude-vscode.editor.open', s.id, prompt);
+    } catch (err) {
+      await copyResume(s);
+    }
+  };
+  const folders = (vscode.workspace.workspaceFolders || []).map((f) => m.pathKey(f.uri.fsPath));
+  if (folders.includes(m.pathKey(s.cwd))) return run();
+  const pick = await vscode.window.showInformationMessage(
+    `This session runs in ${m.cleanPath(s.cwd)}, not in this window's folder.`,
+    'Open its folder', 'Try here', 'Copy resume command');
+  if (pick === 'Open its folder') {
+    await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(s.cwd), { forceNewWindow: true });
+  } else if (pick === 'Try here') {
+    await run();
+  } else if (pick === 'Copy resume command') {
+    await copyResume(s);
+  }
+  return undefined;
+}
+
+function execFileP(cmd, args, timeout) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout, windowsHide: true }, (err, stdout, stderr) => {
+      if (err) { err.stdout = stdout; err.stderr = stderr; reject(err); } else resolve({ stdout, stderr });
+    });
+  });
+}
+
+async function findPython() {
+  const custom = setting('python', '');
+  const candidates = custom ? [[custom, []]]
+    : WIN ? [['py', ['-3']], ['python', []], ['python3', []]] : [['python3', []], ['python', []]];
+  for (const [cmd, pre] of candidates) {
+    try {
+      const { stdout } = await execFileP(cmd, [...pre, '-c', 'import sys;print(sys.version_info>=(3,9));print(sys.executable)'], 15000);
+      const [ok, exe] = stdout.trim().split(/\r?\n/);
+      if (ok === 'True' && exe) return exe.trim();
+    } catch { /* try the next one */ }
+  }
+  return null;
+}
+
+// ------------------------------------------------------------------ activation
+
+function activate(context) {
+  const state = { view: null, known: null };
+  const needs = new NeedsProvider(state);
+  const docs = new DocsProvider();
+  const previews = new PreviewProvider();
+  const output = vscode.window.createOutputChannel('Waiting On You');
+  const needsView = vscode.window.createTreeView('waitingOnYou.needs', { treeDataProvider: needs, showCollapseAll: true });
+  const docsView = vscode.window.createTreeView('waitingOnYou.docs', { treeDataProvider: docs, showCollapseAll: true });
+  const status = vscode.window.createStatusBarItem('waitingOnYou.status', vscode.StatusBarAlignment.Left, 100);
+  status.name = 'Waiting On You';
+  status.command = 'waitingOnYou.focus';
+  context.subscriptions.push(needsView, docsView, status, output,
+    vscode.workspace.registerTextDocumentContentProvider(SCHEME, previews));
+
+  const bundledCore = path.join(context.extensionPath, 'python', 'waiting_on_you.py');
+  const placeCore = () => {
+    try { return m.installCore(storeHome(), bundledCore); } catch (err) { output.appendLine(`could not place the hook script: ${err}`); return null; }
+  };
+  placeCore();
+
+  const notifyNew = (view) => {
+    const keys = new Map();
+    for (const p of view.projects) {
+      for (const e of p.sessions) {
+        if (e.state === 'permission') {
+          keys.set(`perm:${e.session.id}:${e.session.since}`,
+            `${p.name} / ${sessionTitle(e.session)} needs permission${e.session.permission ? `: ${e.session.permission}` : ''}`);
+        }
+        for (const it of e.items) keys.set(`item:${it.id}`, `${p.name} / ${e.session.label || 'no session'}: ${it.kind}: ${it.title}`);
+      }
+    }
+    const fresh = state.known ? [...keys.keys()].filter((k) => !state.known.has(k)) : [];
+    state.known = new Set(keys.keys());
+    if (!fresh.length || !setting('notify', true) || !vscode.window.state.focused) return;
+    const text = fresh.length === 1 ? keys.get(fresh[0]) : `${fresh.length} new: ${keys.get(fresh[0])}, ...`;
+    vscode.window.showInformationMessage(`Waiting On You: ${text}`, 'Show').then((pick) => {
+      if (pick === 'Show') vscode.commands.executeCommand('waitingOnYou.focus');
+    });
+  };
+
+  const refresh = () => {
+    const view = m.buildView(storeHome(), { idleHours: Number(setting('idleHours', 12)) });
+    state.view = view;
+    needs.fire();
+    previews.fire();
+    const n = view.count;
+    needsView.badge = n ? { value: n, tooltip: `${n} waiting on you` } : undefined;
+    if (n && setting('statusBar', true)) {
+      status.text = `$(bell-dot) ${n} waiting`;
+      const lines = [];
+      for (const p of view.projects) {
+        for (const e of p.sessions) {
+          if (e.state === 'permission') lines.push(`${p.name} / ${e.session.label}: needs permission`);
+          for (const it of e.items) lines.push(`${p.name} / ${e.session.label || 'no session'}: ${it.title}`);
+        }
+      }
+      status.tooltip = `Waiting on you:\n${lines.slice(0, 12).join('\n')}${lines.length > 12 ? '\n...' : ''}`;
+      status.show();
+    } else {
+      status.hide();
+    }
+    notifyNew(view);
+  };
+
+  let timer = null;
+  const schedule = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { try { refresh(); } catch (err) { output.appendLine(`refresh: ${err}`); } }, 300);
+  };
+
+  let watcher = null;
+  const startWatch = () => {
+    if (watcher) { try { watcher.close(); } catch { /* closed */ } watcher = null; }
+    const home = storeHome();
+    try {
+      fs.mkdirSync(home, { recursive: true });
+      // recursive fs.watch: Windows and macOS always, Linux from Node 20; the 30 s poll covers the rest
+      watcher = fs.watch(home, { recursive: true }, (_event, name) => {
+        if (!name || !String(name).includes('.tmp-')) schedule();
+      });
+      watcher.on('error', () => { /* the 30 s poll keeps working */ });
+    } catch (err) {
+      output.appendLine(`watch: ${err}`);
+    }
+  };
+  startWatch();
+  const poll = setInterval(schedule, 30000);
+  const docsPoll = setInterval(() => docs.fire(), 120000);
+  context.subscriptions.push({
+    dispose: () => {
+      clearInterval(poll);
+      clearInterval(docsPoll);
+      clearTimeout(timer);
+      if (watcher) watcher.close();
+    },
+  });
+  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((ev) => {
+    if (ev.affectsConfiguration('waitingOnYou')) { placeCore(); startWatch(); refresh(); docs.fire(); }
+  }));
+
+  const resolveNode = async (node, outcome, askNote) => {
+    if (!node || !node.it) return;
+    let note = '';
+    if (askNote) {
+      note = await vscode.window.showInputBox({ prompt: `${outcome}: ${node.it.title}`, placeHolder: 'Note, e.g. "yes, go on"' });
+      if (note === undefined) return;
+    }
+    const done = m.resolveItem(storeHome(), node.it.id, outcome, note);
+    refresh();
+    if (!done) { vscode.window.showWarningMessage('Waiting On You: this need is already resolved.'); return; }
+    const pick = await vscode.window.showInformationMessage(`Waiting On You: ${outcome}: ${done.title}`, 'Undo');
+    if (pick === 'Undo') {
+      m.reopenItem(storeHome(), done.id);
+      refresh();
+    }
+  };
+
+  const connect = async (tool) => {
+    const script = placeCore();
+    if (!script) { vscode.window.showErrorMessage('Waiting On You: could not place the hook script. See the "Waiting On You" output.'); output.show(); return; }
+    const python = await findPython();
+    if (!python) {
+      const pick = await vscode.window.showErrorMessage(
+        'Waiting On You needs Python 3.9 or later for the agent hooks. Install it, or set "waitingOnYou.python".',
+        'Get Python', 'Open setting');
+      if (pick === 'Get Python') vscode.env.openExternal(vscode.Uri.parse('https://www.python.org/downloads/'));
+      if (pick === 'Open setting') vscode.commands.executeCommand('workbench.action.openSettings', 'waitingOnYou.python');
+      return;
+    }
+    output.appendLine(`> ${python} -I ${script} setup ${tool}`);
+    try {
+      const { stdout, stderr } = await execFileP(python, ['-I', script, 'setup', tool], 30000);
+      output.appendLine(stdout.trim());
+      if (stderr.trim()) output.appendLine(stderr.trim());
+      const first = stdout.trim().split(/\r?\n/)[0] || 'done';
+      vscode.window.showInformationMessage(`Waiting On You: ${first}${tool === 'codex' ? ' Codex asks you to trust the new hooks once.' : ''}`, 'Show output')
+        .then((pick) => { if (pick === 'Show output') output.show(); });
+    } catch (err) {
+      output.appendLine(String(err.stderr || err.message || err));
+      output.show();
+      vscode.window.showErrorMessage(`Waiting On You: setup ${tool} failed. See the "Waiting On You" output.`);
+    }
+    refresh();
+  };
+
+  const reg = (id, fn) => context.subscriptions.push(vscode.commands.registerCommand(id, fn));
+  reg('waitingOnYou.refresh', () => refresh());
+  reg('waitingOnYou.refreshDocs', () => docs.fire());
+  reg('waitingOnYou.focus', () => vscode.commands.executeCommand('workbench.view.extension.waitingOnYou'));
+  reg('waitingOnYou.openStore', () => vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(path.join(storeHome(), 'sessions'))));
+  reg('waitingOnYou.connectClaude', () => connect('claude-code'));
+  reg('waitingOnYou.connectCodex', () => connect('codex'));
+  reg('waitingOnYou.showSession', (node) => node && node.e && showPreview('session', node.e.session.id));
+  reg('waitingOnYou.showItem', (node) => node && node.it && showPreview('item', node.it.id));
+  reg('waitingOnYou.openSession', (node) => node && node.e && openSession(node.e.session));
+  reg('waitingOnYou.copySessionId', (node) => node && node.e && copyResume(node.e.session));
+  reg('waitingOnYou.reply', (node) => {
+    if (!node || !node.it) return undefined;
+    if (!node.e.session.id) {
+      vscode.window.showInformationMessage('Waiting On You: this need has no session. Answer the agent in any session.');
+      return undefined;
+    }
+    return openSession(node.e.session, `Re "${node.it.title}" (${node.it.key || node.it.id}): `);
+  });
+  reg('waitingOnYou.done', (node) => resolveNode(node, 'done', false));
+  reg('waitingOnYou.doneWithNote', (node) => resolveNode(node, 'done', true));
+  reg('waitingOnYou.dismiss', (node) => resolveNode(node, 'dismissed', true));
+  reg('waitingOnYou.copyKey', (node) => node && node.it && vscode.env.clipboard.writeText(node.it.key || node.it.id));
+  reg('waitingOnYou.openRef', async (node) => {
+    if (!node || !node.it) return;
+    const refs = node.it.refs || [];
+    if (!refs.length) return;
+    const ref = refs.length === 1 ? refs[0] : await vscode.window.showQuickPick(refs, { placeHolder: 'Open which link?' });
+    if (!ref) return;
+    const conf = node.p.conf || findConf(node.it.project);
+    const url = m.resolveLink(ref, conf);
+    if (url) { vscode.env.openExternal(vscode.Uri.parse(url)); return; }
+    const parts = /^(.+?)(?::(\d+))?$/.exec(ref);
+    const file = path.isAbsolute(parts[1]) ? parts[1] : path.join((conf && conf.root) || '', parts[1]);
+    if (fs.existsSync(file)) {
+      const doc = await vscode.workspace.openTextDocument(file);
+      const line = parts[2] ? Math.max(0, Number(parts[2]) - 1) : 0;
+      await vscode.window.showTextDocument(doc, { selection: new vscode.Range(line, 0, line, 0) });
+      return;
+    }
+    vscode.window.showInformationMessage(`Waiting On You: no link rule or file for "${ref}". Add link rules with: waiting-on-you project add NAME ROOT --link REGEX=>URL (${REPO}#projects)`);
+  });
+
+  refresh();
+}
+
+function deactivate() {}
+
+module.exports = { activate, deactivate };

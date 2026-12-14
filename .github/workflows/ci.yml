@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.13"]
+        include:
+          - os: ubuntu-latest
+            python: "3.9"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -v
+
+  extension:
+    name: Extension (JavaScript tests, vsix)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Parity fixture (the view the Python side builds)
+        run: python tests/parity_fixture.py "$RUNNER_TEMP/parity"
+      - name: JavaScript tests
+        run: node --test vscode/test/model.test.js
+        env:
+          PARITY_DIR: ${{ runner.temp }}/parity
+      - name: Syntax check
+        run: node --check vscode/extension.js && node --check vscode/model.js
+      - name: Stage and pack with vsce
+        run: |
+          python scripts/build_vsix.py --stage
+          mkdir -p dist
+          cd vscode && npx --yes @vscode/vsce@3.2.1 package --no-dependencies --out ../dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vsix
+          path: dist/*.vsix
+
+  package:
+    name: Python package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade build
+      - run: python -m build --outdir dist/python
+      - name: The installed command runs
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install dist/python/*.whl
+          /tmp/venv/bin/waiting-on-you --version
+          /tmp/venv/bin/woy doctor
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-package
+          path: dist/python/*
