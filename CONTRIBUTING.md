@@ -31,4 +31,4 @@ CI runs the Python tests on Linux, macOS and Windows, the JavaScript tests, and 
 
 ## Releases
 
-Maintainers: see [docs/PUBLISHING.md](docs/PUBLISHING.md).
+The maintainer tags a version (`vX.Y.Z`); the Release workflow tests, builds and publishes it. A pull request needs no version change.
