@@ -94,6 +94,9 @@ jobs:
   extension-stores:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # Open VSX trusted publishing (no token stored)
     env:  # job level: a step's own env cannot be read in its `if`
       OVSX_PAT: ${{ secrets.OVSX_PAT }}
       VSCE_PAT: ${{ secrets.VSCE_PAT }}
@@ -105,8 +108,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Open VSX
-        if: env.OVSX_PAT != ''
+      - name: Open VSX (trusted publishing)
+        # needs: you own the namespace, the extension exists, and a trusted publisher for this repo and release.yml
+        if: vars.OPENVSX_TRUSTED == 'true'
+        run: npx --yes ovsx@1.4.0 publish dist/vsix/*.vsix --trusted-publishing
+      - name: Open VSX (token)
+        if: vars.OPENVSX_TRUSTED != 'true' && env.OVSX_PAT != ''
         run: |
           # ovsx 1.2+ sends the token in an Authorization header; 0.10.x sent it as a URL parameter, which the registry refuses
           npx --yes ovsx@1.4.0 create-namespace hazho -p "$OVSX_PAT" || true  # fails harmlessly when it exists
