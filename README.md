@@ -47,7 +47,6 @@ Two feeders fill one store (`~/.waiting-on-you`):
 
 ```sh
 pipx install waiting-on-you        # or: uv tool install waiting-on-you
-# until the PyPI release:  pipx install git+https://github.com/hazho/waiting-on-you
 waiting-on-you setup claude-code   # and/or: waiting-on-you setup codex
 waiting-on-you watch               # keep it open in a terminal pane
 ```
