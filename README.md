@@ -40,7 +40,9 @@ Two feeders fill one store (`~/.waiting-on-you`):
 
 ### VS Code (and Cursor, Windsurf, VSCodium)
 
-1. Install **Waiting On You** from the Extensions view: VS Code Marketplace, or Open VSX for the forks. Or download the `.vsix` from the [latest release](https://github.com/hazho/waiting-on-you/releases) and run `code --install-extension waiting-on-you-<version>.vsix`.
+1. Install it:
+   - **Cursor, Windsurf, VSCodium:** search **Waiting On You** in the Extensions view ([Open VSX](https://open-vsx.org/extension/hazho/waiting-on-you)).
+   - **VS Code:** download `waiting-on-you-<version>.vsix` from the [latest release](https://github.com/hazho/waiting-on-you/releases) and run `code --install-extension waiting-on-you-<version>.vsix` (it is not in the VS Code Marketplace yet).
 2. Open the **Waiting On You** view in the activity bar and click **Connect Claude Code** or **Connect Codex**. This adds the hooks once, for all projects. It needs Python 3.9 or later.
 
 ### Terminal only (any IDE, or none)
