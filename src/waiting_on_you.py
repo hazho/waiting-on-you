@@ -38,7 +38,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 NAME = "Waiting On You"
 KINDS = ("decision", "approval", "answer", "action", "review")
@@ -948,6 +948,8 @@ def build_view(home: Path, show_all: bool = False, project_filter: str | None = 
     for entry in projects.values():
         entry["sessions"].sort(key=lambda x: (order.get(x["state"], 5), -len(x["items"]),
                                               -parse_iso(x["session"].get("updated"))))
+    for entry in projects.values():
+        entry["reminders"] = docs_reminders(entry, next((c for c in cfg["projects"] if c.get("name") == entry["name"]), None))
     plist = sorted(projects.values(), key=lambda p: (-p["count"], p["name"].lower()))
     if project_filter:
         plist = [p for p in plist if p["name"].lower() == project_filter.lower()]
@@ -960,10 +962,19 @@ def item_order(item: dict):
     return (PRIORITY_RANK.get(item.get("priority") or "normal", 2), item.get("created", ""))
 
 
+def docs_reminders(entry: dict, conf: dict | None) -> list:
+    """A reminder to add project docs, for a project in the list that has none and has not turned it off.
+    It is shown under the project and does not count as waiting on you."""
+    if entry["name"] == "?" or (conf and conf.get("docs")) or (conf or {}).get("docs_reminder", True) is False:
+        return []
+    return [{"id": f"docs:{entry['name']}", "kind": "docs", "title": f"Add project docs for {entry['name']}",
+             "project": entry["name"], "root": entry.get("root") or ""}]
+
+
 def summarize(view: dict) -> dict:
     """The shape of a view without times: used to check that the extension keeps the same rules."""
     return {"count": view["count"], "projects": [
-        {"name": p["name"], "count": p["count"], "sessions": [
+        {"name": p["name"], "count": p["count"], "reminders": [r["id"] for r in p.get("reminders", [])], "sessions": [
             {"id": e["session"].get("id", ""), "state": e["state"], "items": [i.get("id") for i in e["items"]]}
             for e in p["sessions"]]}
         for p in view["projects"]],
@@ -990,6 +1001,9 @@ def render_text(view: dict) -> str:
     for p in view["projects"]:
         lines.append("")
         lines.append(f"{p['name']}  ({p['root']})  {p['count']}")
+        for r in p.get("reminders", []):
+            lines.append(f"  [tip] {r['title']}: waiting-on-you project add \"{p['name']}\" \"{r['root']}\" --doc LABEL=GLOB"
+                         " (or --docs-reminder off)")
         for entry in p["sessions"]:
             sid = entry["session"].get("id", "")
             tool = entry["session"].get("tool", "")
@@ -1440,6 +1454,8 @@ def cmd_project(args, home: Path) -> int:
         proj = {"name": args.name}
         cfg["projects"].append(proj)
     proj["root"] = clean_path(args.root)
+    if args.docs_reminder:
+        proj["docs_reminder"] = args.docs_reminder == "on"
     for spec in args.doc or []:
         label, _, glob = spec.partition("=")
         proj.setdefault("docs", {})[label.strip()] = glob.strip()
@@ -1607,6 +1623,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("root", nargs="?")
     pr.add_argument("--doc", action="append", help="LABEL=GLOB under the root, e.g. 'Plans=docs/plans/*.md'")
     pr.add_argument("--link", action="append", help="REGEX=>URL with $1.., e.g. '^#(\\d+)$=>https://x/issues/$1'")
+    pr.add_argument("--docs-reminder", choices=("on", "off"),
+                    help="off: no reminder to add docs for this project (it shows while the project has none)")
 
     st = sub.add_parser("setup", help="connect an agent tool: add the hooks to its settings (a copy of the old file is kept)")
     st.add_argument("tool", choices=TOOLS)

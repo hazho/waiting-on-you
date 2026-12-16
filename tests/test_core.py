@@ -569,6 +569,25 @@ class ReviewFixes(StoreCase):
         self.assertEqual(woy.item_state({"folder": "someday", "status": "open"}, {f["id"]: f for f in folders}, "2026-01-01"),
                          (True, False))  # counts: null counts, as in JavaScript
 
+class DocsReminder(StoreCase):
+    def test_reminder_for_projects_without_docs(self):
+        other = Path(self.tmp.name) / "blog"
+        other.mkdir()
+        self.hook("Stop", sid="p1")                       # Proj: configured, no docs
+        self.hook("Stop", sid="b1", cwd=str(other))       # blog: not configured
+        view = woy.build_view(self.home)
+        reminders = {p["name"]: [r["id"] for r in p["reminders"]] for p in view["projects"]}
+        self.assertEqual(reminders, {"Proj": ["docs:Proj"], "blog": ["docs:blog"]})
+        self.assertEqual(view["count"], 0)  # a reminder does not count
+        self.assertIn("[tip] Add project docs for blog", woy.render_text(view))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(woy.main(["project", "add", "Proj", self.root, "--doc", "Plans=plans/*.md"]), 0)
+            self.assertEqual(woy.main(["project", "add", "blog", str(other), "--docs-reminder", "off"]), 0)
+        view = woy.build_view(self.home)
+        self.assertEqual({p["name"]: p["reminders"] for p in view["projects"]}, {"Proj": [], "blog": []})
+        self.assertIs(next(c for c in woy.load_config(self.home)["projects"] if c["name"] == "blog")["docs_reminder"], False)
+
 class Parity(unittest.TestCase):
     """The fixture the extension's tests read (tests/parity_fixture.py) gives the view the Python side expects."""
 

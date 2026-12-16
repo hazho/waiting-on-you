@@ -126,7 +126,7 @@ waiting-on-you delay release-notes --to 3d --reason "after the freeze"
 
 A need in your own folder still counts as waiting, unless the folder was made with `--no-count`. Every need can also have a **priority** (urgent, high, normal, low; the list is ordered by it), a **due** date (shown red when overdue), and links to other needs: **depends on** (it shows as blocked while the other is open) and **related to**. Agents can set all of these with `add --folder --set --priority --due --depends-on --related-to`.
 
-In VS Code, the **Folders** group at the end of the "Waiting on you" tree lists each folder with its needs (`waitingOnYou.showFolders` hides it); right-click a need to move, delay, archive, restore, link, set its due date or priority.
+In VS Code, the sidebar has three sections: **Waiting On You**, **Folders (categories)** (each folder with its needs) and **Project Docs**; right-click a need to move, delay, archive, restore, link, set its due date or priority.
 
 ## Appearance (VS Code)
 
@@ -148,7 +148,8 @@ waiting-on-you project add Shop ~/code/shop \
 
 - A session in `~/code/shop/wt-checkout` then shows under **Shop** with the label `wt-checkout`.
 - A need with `--ref "#42"` gets a link to issue 42.
-- The **Project docs** view in VS Code lists the newest files of each doc group.
+- The **Project Docs** section in VS Code lists the newest files of each doc group.
+- A project in the list with no docs set up shows a tip row, **Add project docs for <project>**. It does not count as waiting. Click it to ask the agent (or, with no chat in that project, start one in its folder with the request typed in), to set the docs up yourself, or to turn the tip off for that project (`project add NAME ROOT --docs-reminder off`).
 
 ## Privacy
 

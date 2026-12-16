@@ -47,6 +47,7 @@ File names are the id with every character outside `A-Za-z0-9_.-` replaced by `_
 
 - A session belongs to the project with the deepest `root` that holds its folder. With no match, its folder's name is the project and the folder is the root.
 - `docs`: label to glob, relative to `root` (`*` one level, `**` any depth). Viewers list the newest files first.
+- `docs_reminder`: `false` stops the "add project docs" reminder for a project without `docs` (view rule 8).
 - `links`: the first rule whose `pattern` matches at the start of a ref turns it into a URL; `$1`..`$9` are the groups (a missing group is empty). A ref that is already a URL stays as it is.
 
 ### Folders (`folders`, 1.1)
@@ -132,3 +133,4 @@ Moving a need (`waiting-on-you move`, or the extension): put the folder id in `f
 5. **Order.** Projects: higher count first, then name (case-insensitive). Sessions: `permission`, `waiting`, `working`, no session, `closed`; then more items first; then the newest `updated` first. Items: priority (`urgent`, `high`, `normal`, `low`), then oldest `created` first; ties keep the file-name order.
 6. **Marks (view only).** A need is *blocked* when an entry of `depends_on` names another open need (by id or key), and *overdue* when `due` is before today.
 7. **Folder counts.** For each folder: the open needs in it (and how many are back), and for a resolving folder the resolved needs in it.
+8. **Project docs reminder.** A project in the view whose config entry has no `docs` (or which has no entry) shows a reminder, id `docs:<project>`, unless its entry has `docs_reminder: false`. It is listed with the project and does not count.

@@ -412,6 +412,38 @@ function parseFieldSpec(spec) {
 }
 
 // Adds a user folder to config.json (built-in ids and existing ids are refused).
+// A reminder to add project docs, for a project in the list that has none and has not turned it off.
+// It shows under the project and does not count as waiting on you (same rule as waiting_on_you.py).
+function docsReminders(entry, conf) {
+  if (entry.name === '?' || (conf && conf.docs && Object.keys(conf.docs).length) || (conf && conf.docs_reminder === false)) return [];
+  return [{ id: `docs:${entry.name}`, kind: 'docs', title: `Add project docs for ${entry.name}`, project: entry.name, root: entry.root || '' }];
+}
+
+// Changes one project in config.json (made when missing); an unreadable config.json is never overwritten.
+function updateProject(home, name, root, change) {
+  const file = path.join(home, 'config.json');
+  const cfg = readJsonStrict(file) || {};
+  if (typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error(`${file} is not a JSON object; fix it first (nothing was changed)`);
+  if (!Array.isArray(cfg.projects)) cfg.projects = [];
+  let proj = cfg.projects.find((x) => x && x.name === name);
+  if (!proj) {
+    proj = { name, root: cleanPath(root) };
+    cfg.projects.push(proj);
+  }
+  change(proj);
+  if (!cfg.version) cfg.version = 1;
+  writeJsonAtomic(file, cfg);
+  return proj;
+}
+
+function setProjectDocs(home, name, root, docs) {
+  return updateProject(home, name, root, (proj) => { proj.docs = { ...(proj.docs || {}), ...docs }; });
+}
+
+function setDocsReminder(home, name, root, on) {
+  return updateProject(home, name, root, (proj) => { proj.docs_reminder = Boolean(on); });
+}
+
 function addFolder(home, { name, color = '', icon = 'folder', description = '', counts = true, fields = [] }) {
   const file = path.join(home, 'config.json');
   const cfg = readJsonStrict(file) || {};
@@ -482,6 +514,7 @@ function buildView(home, { idleHours = 12, now = Date.now(), today = todayIso() 
       || b.items.length - a.items.length
       || parseIso(b.session.updated) - parseIso(a.session.updated));
   }
+  for (const e of projects.values()) e.reminders = docsReminders(e, e.conf);
   const list = [...projects.values()].sort((a, b) => b.count - a.count || lowerCompare(a.name, b.name));
   return {
     count: list.reduce((n, p) => n + p.count, 0), projects: list, confs, known: sessions.size + allOpen.length,
@@ -495,6 +528,7 @@ function summarize(view) {
     projects: view.projects.map((p) => ({
       name: p.name,
       count: p.count,
+      reminders: (p.reminders || []).map((r) => r.id),
       sessions: p.sessions.map((e) => ({ id: e.session.id || '', state: e.state, items: e.items.map((i) => i.id) })),
     })),
     folders: Object.fromEntries((view.folders || []).map((f) => [f.id, [f.count, f.back]])),
@@ -647,7 +681,7 @@ function badgeText(n) {
 module.exports = {
   STATE_ORDER, defaultHome, readJson, readJsonStrict, readDir, safeName, isoNow, parseIso, age, cleanPath, pathKey,
   resolveLink, effectiveState, buildView, summarize, globToRegex, listDocs, moveItem, resolveItem,
-  reopenItem, installCore, versionOf, colorId, fillTemplate, badgeText,
+  reopenItem, installCore, versionOf, colorId, fillTemplate, badgeText, docsReminders, setProjectDocs, setDocsReminder,
   PRIORITIES, BUILTIN_FOLDERS, INBOX, todayIso, parseDate, loadFolders, findFolder, folderOf, parseField, applyFields,
   itemState, itemFlags, itemOrder, folderCounts, folderItems, moveToFolder, linkItem, editItem, parseFieldSpec, addFolder, slug,
 };
