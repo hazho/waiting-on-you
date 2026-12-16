@@ -379,6 +379,148 @@ class Setup(StoreCase):
         self.assertIn("codex: not connected", out.getvalue())
 
 
+class Folders(StoreCase):
+    def need(self, title, **kw):
+        kw.setdefault("cwd", self.root)
+        kw.setdefault("session", "s1")
+        return woy.add_item(self.home, kind=kw.pop("kind", "action"), title=title, **kw)[0]
+
+    def setUp(self):
+        super().setUp()
+        self.hook("UserPromptSubmit", prompt="go")
+
+    def test_builtins_and_overrides(self):
+        cfg = {"folders": [{"id": "delayed", "name": "Later", "color": "orange", "counts": True,
+                            "fields": [{"key": "who", "type": "text"}]},
+                           {"id": "vendor", "name": "Waiting for vendor", "color": "purple"}]}
+        folders = woy.load_folders(cfg)
+        self.assertEqual([f["id"] for f in folders], ["delayed", "done", "archived", "vendor"])
+        delayed = folders[0]
+        self.assertEqual((delayed["name"], delayed["color"], delayed["counts"]), ("Later", "orange", False))
+        self.assertEqual([f["key"] for f in delayed["fields"]], ["delayed_to", "reason", "who"])
+        self.assertTrue(folders[3]["counts"])
+        self.assertEqual(woy.find_folder(folders, "waiting FOR vendor")["id"], "vendor")
+
+    def test_dates(self):
+        self.assertEqual(woy.parse_date("tomorrow", "2026-12-31"), "2027-01-01")
+        self.assertEqual(woy.parse_date("3d", "2026-12-30"), "2027-01-02")
+        self.assertEqual(woy.parse_date("2w", "2026-12-01"), "2026-12-15")
+        self.assertEqual(woy.parse_date("2026-02-03"), "2026-02-03")
+        with self.assertRaises(ValueError):
+            woy.parse_date("next friday")
+
+    def test_delay_hides_until_the_date(self):
+        a = self.need("Later one")
+        b = self.need("Back already")
+        with self.assertRaises(ValueError):
+            woy.move_item(self.home, a["id"], "delayed")  # Delayed to is required
+        woy.move_item(self.home, a["id"], "Delayed", {"delayed_to": "2999-01-01", "reason": "after the release"})
+        woy.move_item(self.home, b["id"], "delayed", {"delayed_to": "2000-01-01"})
+        view = woy.build_view(self.home)
+        ids = [i["id"] for p in view["projects"] for e in p["sessions"] for i in e["items"]]
+        self.assertEqual(ids, [b["id"]])
+        self.assertEqual(view["count"], 1)
+        back = [i for p in view["projects"] for e in p["sessions"] for i in e["items"]][0]
+        self.assertTrue(back["_flags"]["back"])
+        delayed = next(f for f in view["folders"] if f["id"] == "delayed")
+        self.assertEqual((delayed["count"], delayed["back"]), (2, 1))
+        stored = woy.find_item(self.home, a["id"])
+        self.assertEqual(stored["fields"]["delayed"], {"delayed_to": "2999-01-01", "reason": "after the release"})
+        self.assertIn("moved to Delayed", stored["history"][-1]["what"])
+
+    def test_done_archived_and_back_to_inbox(self):
+        a = self.need("Finish it")
+        woy.move_item(self.home, a["id"], "done", {"note": "shipped"})
+        self.assertEqual(woy.load_items(self.home), [])
+        resolved = woy.find_item(self.home, a["id"], "resolved")
+        self.assertEqual((resolved["status"], resolved["folder"], resolved["note"]), ("done", "done", "shipped"))
+        woy.move_item(self.home, a["id"], "archived", {"reason": "old"})
+        self.assertEqual(woy.find_item(self.home, a["id"], "resolved")["status"], "archived")
+        woy.move_item(self.home, a["id"], "inbox")
+        back = woy.find_item(self.home, a["id"])
+        self.assertEqual((back["status"], back["folder"]), ("open", ""))
+        # resolve_item and reopen_item keep the folder in step
+        woy.resolve_item(self.home, a["id"], status="dismissed")
+        self.assertEqual(woy.find_item(self.home, a["id"], "resolved")["folder"], "archived")
+        woy.reopen_item(self.home, a["id"])
+        self.assertEqual(woy.find_item(self.home, a["id"])["folder"], "")
+        _, items = woy.folder_items(self.home, "done")
+        self.assertEqual(items, [])
+
+    def test_custom_folder_fields_and_counting(self):
+        woy.save_folder(self.home, "vendor", create=True, name="Waiting for vendor", color="purple",
+                        fields=[woy.parse_field_spec("eta:date:ETA!"), woy.parse_field_spec("size:choice=s|m|l"),
+                                woy.parse_field_spec("cost:number")])
+        woy.save_folder(self.home, "someday", create=True, name="Someday", counts=False)
+        with self.assertRaises(ValueError):
+            woy.save_folder(self.home, "vendor", create=True, name="again")
+        a = self.need("Parts")
+        with self.assertRaises(ValueError):
+            woy.move_item(self.home, a["id"], "vendor", {"size": "xl", "eta": "3d"})
+        woy.move_item(self.home, a["id"], "vendor", {"size": "m", "eta": "2026-12-20", "cost": "12.5"})
+        stored = woy.find_item(self.home, a["id"])
+        self.assertEqual(stored["fields"]["vendor"], {"size": "m", "eta": "2026-12-20", "cost": 12.5})
+        b = self.need("Maybe later")
+        woy.move_item(self.home, b["id"], "someday")
+        view = woy.build_view(self.home)
+        ids = [i["id"] for p in view["projects"] for e in p["sessions"] for i in e["items"]]
+        self.assertEqual(ids, [a["id"]])  # vendor counts, someday does not
+        self.assertEqual(view["count"], 1)
+        with self.assertRaises(ValueError):
+            woy.parse_field_spec("bad key:text")
+        with self.assertRaises(ValueError):
+            woy.save_folder(self.home, "someday", create=False, until="nope")
+
+    def test_links_priority_due(self):
+        a = self.need("Deploy", key="deploy")
+        b = self.need("Write notes", depends_on=["deploy"], related_to=["x"], priority="high", due="2000-01-01")
+        c = self.need("Urgent fix", priority="urgent")
+        view = woy.build_view(self.home)
+        items = [i for p in view["projects"] for e in p["sessions"] for i in e["items"]]
+        self.assertEqual([i["id"] for i in items], [c["id"], b["id"], a["id"]])  # urgent, high, normal
+        flags = items[1]["_flags"]
+        self.assertEqual((flags["blocked_by"], flags["overdue"]), ([a["id"]], True))
+        woy.resolve_item(self.home, "deploy")
+        view = woy.build_view(self.home)
+        flags = [i for p in view["projects"] for e in p["sessions"] for i in e["items"] if i["id"] == b["id"]][0]["_flags"]
+        self.assertEqual(flags["blocked_by"], [])  # the dependency is done
+        woy.link_item(self.home, b["id"], related_to=["x"], remove=True)
+        woy.link_item(self.home, b["id"], depends_on=[b["id"]])  # never on itself
+        stored = woy.find_item(self.home, b["id"])
+        self.assertEqual((stored["related_to"], stored["depends_on"]), ([], ["deploy"]))
+        woy.edit_item(self.home, b["id"], due="none", priority="low", title="  Write   notes  ")
+        stored = woy.find_item(self.home, b["id"])
+        self.assertEqual((stored["due"], stored["priority"], stored["title"]), ("", "low", "Write notes"))
+        with self.assertRaises(ValueError):
+            woy.add_item(self.home, kind="action", title="x", priority="soon", cwd=self.root)
+
+    def test_cli(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(woy.main(["add", "--kind", "decision", "--title", "Pick a vendor", "--key", "pick",
+                                       "--session", "s1", "--priority", "high", "--due", "2999-01-01"]), 0)
+            self.assertEqual(woy.main(["folder", "add", "Waiting for vendor", "--color", "purple",
+                                       "--field", "eta:date:ETA!", "--depends-on", "delayed"]), 0)
+            self.assertEqual(woy.main(["move", "pick", "waiting-for-vendor", "--set", "eta=2026-12-20"]), 0)
+            self.assertEqual(woy.main(["folder", "edit", "waiting-for-vendor", "--rename", "Vendor", "--no-count"]), 0)
+            self.assertEqual(woy.main(["delay", "pick", "--to", "2999-01-01", "--reason", "holiday"]), 0)
+            self.assertEqual(woy.main(["folder", "list"]), 0)
+            self.assertEqual(woy.main(["list", "--folder", "delayed"]), 0)
+            self.assertEqual(woy.main(["link", "pick", "--related-to", "other"]), 0)
+            self.assertEqual(woy.main(["edit", "pick", "--priority", "urgent"]), 0)
+            self.assertEqual(woy.main(["archive", "pick", "--reason", "not needed"]), 0)
+            self.assertEqual(woy.main(["list"]), 0)
+        text = out.getvalue()
+        self.assertIn("pick", text)
+        self.assertIn("folder waiting-for-vendor: Vendor", text)
+        self.assertIn("delayed_to=2999-01-01, reason=holiday", text)
+        self.assertIn("vendor", text.lower())
+        self.assertIn("Archived 1", text)
+        with redirect_stdout(io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertEqual(woy.main(["move", "pick", "nowhere"]), 1)
+            self.assertEqual(woy.main(["delay", "nothing", "--to", "tomorrow"]), 1)
+
+
 class Parity(unittest.TestCase):
     """The fixture the extension's tests read (tests/parity_fixture.py) gives the view the Python side expects."""
 
@@ -387,7 +529,9 @@ class Parity(unittest.TestCase):
         import parity_fixture
         with tempfile.TemporaryDirectory() as tmp:
             expected = parity_fixture.write(Path(tmp))
-            self.assertEqual(expected["count"], 4)
+            self.assertEqual(expected["count"], 7)
+            self.assertEqual(expected["folders"], {"delayed": [2, 1], "done": [1, 0], "archived": [0, 0],
+                                                   "vendor": [1, 0], "someday": [1, 0]})
             states = [e["state"] for e in expected["projects"][0]["sessions"]]
             self.assertEqual(states[0], "permission")
 

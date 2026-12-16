@@ -1,7 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
+- Folders (#3): built-in **Delayed** (needs come back by themselves on their date), **Done** and **Archived**, and your own folders with a name, colour, icon, typed fields (text, date, number, choice), a counts / does-not-count rule and links to other folders. CLI: `folder list/add/edit`, `move`, `delay`, `archive`, `list --folder`. VS Code: a Folders view and Move, Delay, Archive and Restore actions.
+- Needs get a priority (orders the list), a due date (red when overdue) and links: depends on (shows as blocked) and related to. CLI: `link`, `edit`, and new `add` options.
+- Store format 1.1 (`docs/SPEC.md`); version 1 stores need no change.
+- CI loads the real extension against a stub of the VS Code API and draws every view, so a runtime error in the UI fails the build.
 - VS Code: projects, sessions and needs look different by default (coloured project label and icon, count badge). Each layer's icon, colour, label and description is a setting (`waitingOnYou.style.*`), with `{placeholder}` templates; `waitingOnYou.layout` groups the tree three ways; new command "Customize appearance..." (#2).
 
 ## 0.1.0

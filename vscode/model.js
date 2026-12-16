@@ -89,11 +89,318 @@ function effectiveState(s) {
   return state;
 }
 
-function buildView(home, { idleHours = 12, now = Date.now() } = {}) {
+// ------------------------------------------------------------------ folders, fields, links (same rules as waiting_on_you.py)
+
+const PRIORITIES = ['urgent', 'high', 'normal', 'low'];
+const PRIORITY_RANK = { urgent: 0, high: 1, normal: 2, low: 3 };
+const FIELD_TYPES = ['text', 'date', 'number', 'choice'];
+const INBOX = 'inbox';
+const BUILTIN_FOLDERS = [
+  {
+    id: 'delayed', name: 'Delayed', color: 'yellow', icon: 'watch', builtin: true, counts: false,
+    until: 'delayed_to', description: 'Not now. It comes back on its date.',
+    fields: [{ key: 'delayed_to', label: 'Delayed to', type: 'date', required: true },
+      { key: 'reason', label: 'Reason', type: 'text' }],
+  },
+  {
+    id: 'done', name: 'Done', color: 'green', icon: 'check', builtin: true, counts: false,
+    resolves: 'done', description: 'Finished.', fields: [{ key: 'note', label: 'Note', type: 'text' }],
+  },
+  {
+    id: 'archived', name: 'Archived', color: 'gray', icon: 'archive', builtin: true, counts: false,
+    resolves: 'archived', description: 'Kept, out of sight.', fields: [{ key: 'reason', label: 'Reason', type: 'text' }],
+  },
+];
+const RESOLVED_FOLDER = { done: 'done', archived: 'archived', dismissed: 'archived' };
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+function dateIso(d) { return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; }
+function todayIso() { return dateIso(new Date()); }
+
+function parseDate(value, today) {
+  const v = String(value).trim().toLowerCase();
+  const base = today ? new Date(`${today}T00:00:00`) : new Date();
+  const plus = (days) => { const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + days); return dateIso(d); };
+  if (v === 'today') return plus(0);
+  if (v === 'tomorrow') return plus(1);
+  const m = /^\+?(\d+)\s*([dw])$/.exec(v);
+  if (m) return plus(Number(m[1]) * (m[2] === 'w' ? 7 : 1));
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v);
+  if (iso) {
+    const d = new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
+    if (dateIso(d) === v) return v;
+  }
+  throw new Error(`not a date: "${value}" (use YYYY-MM-DD, today, tomorrow, 3d or 2w)`);
+}
+
+function loadFolders(cfg) {
+  const byId = new Map(BUILTIN_FOLDERS.map((f) => [f.id, JSON.parse(JSON.stringify(f))]));
+  const order = BUILTIN_FOLDERS.map((f) => f.id);
+  for (const f of (cfg && Array.isArray(cfg.folders) ? cfg.folders : [])) {
+    if (!f || typeof f !== 'object' || !f.id) continue;
+    const id = String(f.id);
+    const base = byId.get(id);
+    if (base && base.builtin) {
+      for (const k of ['name', 'color', 'icon', 'description', 'depends_on', 'related_to']) if (k in f) base[k] = f[k];
+      const known = new Set(base.fields.map((x) => x.key));
+      base.fields = base.fields.concat((f.fields || []).filter((x) => x && typeof x === 'object' && !known.has(x.key)));
+      continue;
+    }
+    const entry = { name: id, color: '', icon: 'folder', description: '', counts: true, fields: [], depends_on: [], related_to: [], ...f };
+    delete entry.resolves;
+    entry.builtin = false;
+    byId.set(id, entry);
+    if (!order.includes(id)) order.push(id);
+  }
+  return order.map((id) => byId.get(id));
+}
+
+function findFolder(folders, ref) {
+  const r = String(ref || '').trim().toLowerCase();
+  return folders.find((f) => f.id.toLowerCase() === r || String(f.name || '').toLowerCase() === r) || null;
+}
+
+function folderOf(item) {
+  if (item.folder) return item.folder;
+  return item.status && item.status !== 'open' ? (RESOLVED_FOLDER[item.status] || '') : '';
+}
+
+function parseField(field, raw, today) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return '';
+  const label = field.label || field.key;
+  if (field.type === 'date') return parseDate(raw, today);
+  if (field.type === 'number') {
+    const n = Number(String(raw).trim());
+    if (String(raw).trim() === '' || Number.isNaN(n)) throw new Error(`${label}: not a number: "${raw}"`);
+    return n;
+  }
+  if (field.type === 'choice') {
+    const choices = field.choices || [];
+    if (!choices.includes(String(raw))) throw new Error(`${label}: one of ${choices.join(', ')}`);
+    return String(raw);
+  }
+  return String(raw);
+}
+
+function applyFields(folder, current, values, today) {
+  const out = { ...(current || {}) };
+  const known = new Map((folder.fields || []).map((f) => [f.key, f]));
+  for (const [k, v] of Object.entries(values || {})) out[k] = parseField(known.get(k) || { key: k, type: 'text' }, v, today);
+  for (const f of folder.fields || []) {
+    if (f.required && (out[f.key] === undefined || out[f.key] === '')) throw new Error(`${folder.name} needs ${f.label || f.key}`);
+  }
+  return out;
+}
+
+// [waitsNow, back]: whether an open need waits on you today, and whether it came back from a folder with an "until" date.
+function itemState(item, foldersById, today) {
+  const fid = item.folder || '';
+  const folder = fid ? foldersById.get(fid) : null;
+  if (!folder) return [true, false];
+  if (folder.until) {
+    const when = ((item.fields || {})[fid] || {})[folder.until] || '';
+    return !when || when <= today ? [true, true] : [false, false];
+  }
+  return [folder.counts !== false, false];
+}
+
+function itemFlags(item, foldersById, openRefs, today) {
+  const blocked = (item.depends_on || []).filter((d) => openRefs.has(d) && openRefs.get(d).id !== item.id).map((d) => openRefs.get(d).id);
+  const folder = foldersById.get(item.folder || '');
+  return {
+    folder: folder ? folder.id : '', blocked_by: blocked,
+    overdue: Boolean(item.due) && item.due < today, back: itemState(item, foldersById, today)[1],
+  };
+}
+
+function itemOrder(a, b) {
+  const ra = PRIORITY_RANK[a.priority || 'normal'] ?? 2;
+  const rb = PRIORITY_RANK[b.priority || 'normal'] ?? 2;
+  if (ra !== rb) return ra - rb;
+  const ca = String(a.created || '');
+  const cb = String(b.created || '');
+  return ca < cb ? -1 : ca > cb ? 1 : 0;
+}
+
+function folderCounts(home, folders, openItems, today) {
+  const counts = new Map(folders.map((f) => [f.id, [0, 0]]));
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  for (const it of openItems) {
+    const c = counts.get(it.folder || '');
+    if (!c) continue;
+    c[0] += 1;
+    if (itemState(it, byId, today)[1]) c[1] += 1;
+  }
+  for (const it of readDir(path.join(home, 'items', 'resolved'))) {
+    const c = counts.get(folderOf(it));
+    if (c) c[0] += 1;
+  }
+  return folders.map((f) => ({
+    id: f.id, name: f.name || f.id, color: f.color || '', icon: f.icon || 'folder', count: counts.get(f.id)[0], back: counts.get(f.id)[1],
+  }));
+}
+
+// A folder and the needs in it: an "until" folder by that date, resolved folders newest first, others by priority, then age.
+function folderItems(home, ref, today) {
+  const folders = loadFolders(readJson(path.join(home, 'config.json')) || {});
+  const folder = findFolder(folders, ref);
+  if (!folder) throw new Error(`no folder "${ref}"`);
+  if (folder.resolves) {
+    const items = readDir(path.join(home, 'items', 'resolved')).filter((it) => folderOf(it) === folder.id);
+    items.sort((a, b) => parseIso(b.resolved || b.updated) - parseIso(a.resolved || a.updated));
+    return { folder, items };
+  }
+  const items = readDir(path.join(home, 'items', 'open')).filter((it) => (it.folder || '') === folder.id);
+  if (folder.until) {
+    const when = (it) => String(((it.fields || {})[folder.id] || {})[folder.until] || '');
+    items.sort((a, b) => (when(a) < when(b) ? -1 : when(a) > when(b) ? 1 : (String(a.created) < String(b.created) ? -1 : 1)));
+  } else {
+    items.sort(itemOrder);
+  }
+  return { folder, items, today: today || todayIso() };
+}
+
+function findItemFile(home, id) {
+  for (const status of ['open', 'resolved']) {
+    const file = path.join(home, 'items', status, `${safeName(id)}.json`);
+    const item = readJson(file);
+    if (item) return { status, file, item };
+  }
+  return null;
+}
+
+function writeItem(home, found, item, target) {
+  writeJsonAtomic(found.file, item);
+  if (found.status !== target) {
+    const dst = path.join(home, 'items', target, `${safeName(item.id)}.json`);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    renameRetry(found.file, dst);
+  }
+  return item;
+}
+
+// Puts a need in a folder ("inbox" takes it out). Done and Archived resolve it; any other folder keeps it open.
+function moveToFolder(home, id, folderRef, values, by = 'you', today) {
+  const found = findItemFile(home, id);
+  if (!found) return null;
+  const folders = loadFolders(readJson(path.join(home, 'config.json')) || {});
+  const toInbox = !folderRef || String(folderRef).toLowerCase() === INBOX;
+  const folder = toInbox ? null : findFolder(folders, folderRef);
+  if (!toInbox && !folder) throw new Error(`no folder "${folderRef}"`);
+  const it = found.item;
+  const now = isoNow();
+  if (folder) {
+    it.fields = it.fields || {};
+    it.fields[folder.id] = applyFields(folder, it.fields[folder.id], values, today);
+  }
+  it.folder = folder ? folder.id : '';
+  let target = 'open';
+  if (folder && folder.resolves) {
+    Object.assign(it, { status: folder.resolves, resolved: it.resolved || now, resolved_by: by });
+    const mine = it.fields[folder.id];
+    if (mine.note || mine.reason) it.note = mine.note || mine.reason;
+    target = 'resolved';
+  } else {
+    it.status = 'open';
+    delete it.resolved;
+  }
+  const shown = folder ? Object.entries(it.fields[folder.id]).filter(([, v]) => v !== '').map(([k, v]) => `${k}=${v}`).join(', ') : '';
+  it.updated = now;
+  if (!Array.isArray(it.history)) it.history = [];
+  it.history.push({ at: now, what: `moved to ${folder ? folder.name : 'Inbox'} by ${by}${shown ? ` (${shown})` : ''}` });
+  return writeItem(home, found, it, target);
+}
+
+function linkItem(home, id, dependsOn = [], relatedTo = [], remove = false, by = 'you') {
+  const found = findItemFile(home, id);
+  if (!found) return null;
+  const it = found.item;
+  for (const [name, refs] of [['depends_on', dependsOn], ['related_to', relatedTo]]) {
+    let current = Array.isArray(it[name]) ? [...it[name]] : [];
+    for (const r of refs) {
+      if (remove) current = current.filter((x) => x !== r);
+      else if (!current.includes(r) && r !== it.id && r !== it.key) current.push(r);
+    }
+    it[name] = current;
+  }
+  const now = isoNow();
+  it.updated = now;
+  if (!Array.isArray(it.history)) it.history = [];
+  it.history.push({ at: now, what: `links ${remove ? 'removed' : 'set'} by ${by}` });
+  return writeItem(home, found, it, found.status);
+}
+
+function editItem(home, id, changes, by = 'you') {
+  const found = findItemFile(home, id);
+  if (!found) return null;
+  const it = found.item;
+  if (changes.priority !== undefined) {
+    if (!PRIORITIES.includes(changes.priority)) throw new Error(`priority must be one of ${PRIORITIES.join(', ')}`);
+    it.priority = changes.priority;
+  }
+  if (changes.due !== undefined) {
+    const d = String(changes.due).trim().toLowerCase();
+    it.due = d === '' || d === 'none' ? '' : parseDate(changes.due);
+  }
+  const now = isoNow();
+  it.updated = now;
+  if (!Array.isArray(it.history)) it.history = [];
+  it.history.push({ at: now, what: `edited by ${by}` });
+  return writeItem(home, found, it, found.status);
+}
+
+function slug(text) { return String(text).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'folder'; }
+
+// KEY[:TYPE[:LABEL]][!]; TYPE is text, date, number or choice=a|b|c; "!" makes it required.
+function parseFieldSpec(spec) {
+  let s = String(spec).trim();
+  const required = s.endsWith('!');
+  if (required) s = s.slice(0, -1);
+  const parts = s.split(':');
+  const key = (parts[0] || '').trim();
+  let type = (parts[1] || '').trim() || 'text';
+  const label = parts.slice(2).join(':').trim() || (key.charAt(0).toUpperCase() + key.slice(1).replace(/_/g, ' '));
+  let choices = null;
+  if (type.startsWith('choice=')) { choices = type.slice(7).split('|').filter(Boolean); type = 'choice'; }
+  if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(key) || !FIELD_TYPES.includes(type) || (type === 'choice' && !choices.length)) {
+    throw new Error(`bad field "${spec}": use KEY[:TYPE[:LABEL]][!], TYPE text, date, number or choice=a|b`);
+  }
+  const field = { key, label, type };
+  if (required) field.required = true;
+  if (choices) field.choices = choices;
+  return field;
+}
+
+// Adds a user folder to config.json (built-in ids and existing ids are refused).
+function addFolder(home, { name, color = '', icon = 'folder', description = '', counts = true, fields = [] }) {
+  const file = path.join(home, 'config.json');
+  const cfg = readJson(file) || {};
+  if (!Array.isArray(cfg.projects)) cfg.projects = [];
+  if (!Array.isArray(cfg.folders)) cfg.folders = [];
+  const id = slug(name);
+  if (findFolder(loadFolders(cfg), id) || findFolder(loadFolders(cfg), name)) throw new Error(`folder "${name}" exists`);
+  const entry = { id, name, color, icon, description, counts, fields };
+  cfg.folders.push(entry);
+  if (!cfg.version) cfg.version = 1;
+  writeJsonAtomic(file, cfg);
+  return entry;
+}
+
+function buildView(home, { idleHours = 12, now = Date.now(), today = todayIso() } = {}) {
   const cfg = readJson(path.join(home, 'config.json')) || {};
   const confs = Array.isArray(cfg.projects) ? cfg.projects : [];
   const sessions = new Map(readDir(path.join(home, 'sessions')).filter((s) => s.id).map((s) => [s.id, s]));
-  const items = readDir(path.join(home, 'items', 'open'));
+  const allOpen = readDir(path.join(home, 'items', 'open'));
+  const folders = loadFolders(cfg);
+  const foldersById = new Map(folders.map((f) => [f.id, f]));
+  const openRefs = new Map();
+  for (const it of allOpen) {
+    openRefs.set(it.id, it);
+    if (it.key && !openRefs.has(it.key)) openRefs.set(it.key, it);
+  }
+  const items = allOpen
+    .filter((it) => itemState(it, foldersById, today)[0])
+    .map((it) => ({ ...it, _flags: itemFlags(it, foldersById, openRefs, today) }));
   const idleMs = Number(idleHours) * 3600000;
   const bySession = new Map();
   for (const it of items) {
@@ -111,7 +418,7 @@ function buildView(home, { idleHours = 12, now = Date.now() } = {}) {
   };
   for (const [sid, s] of sessions) {
     const state = effectiveState(s);
-    const its = (bySession.get(sid) || []).sort((a, b) => (String(a.created) < String(b.created) ? -1 : String(a.created) > String(b.created) ? 1 : 0));
+    const its = (bySession.get(sid) || []).sort(itemOrder);
     const recent = now - parseIso(s.updated) < idleMs;
     if (!(its.length || state === 'permission' || (state === 'waiting' && recent))) continue;
     const e = entryFor(s.project || '?', s.root);
@@ -126,6 +433,7 @@ function buildView(home, { idleHours = 12, now = Date.now() } = {}) {
       e.sessions.push(orphan);
     }
     orphan.items.push(it);
+    orphan.items.sort(itemOrder);
     e.count += 1;
   }
   for (const e of projects.values()) {
@@ -134,7 +442,10 @@ function buildView(home, { idleHours = 12, now = Date.now() } = {}) {
       || parseIso(b.session.updated) - parseIso(a.session.updated));
   }
   const list = [...projects.values()].sort((a, b) => b.count - a.count || lowerCompare(a.name, b.name));
-  return { count: list.reduce((n, p) => n + p.count, 0), projects: list, confs, known: sessions.size + items.length };
+  return {
+    count: list.reduce((n, p) => n + p.count, 0), projects: list, confs, known: sessions.size + allOpen.length,
+    folders: folderCounts(home, folders, allOpen, today), folderDefs: folders, today,
+  };
 }
 
 function summarize(view) {
@@ -145,6 +456,7 @@ function summarize(view) {
       count: p.count,
       sessions: p.sessions.map((e) => ({ id: e.session.id || '', state: e.state, items: e.items.map((i) => i.id) })),
     })),
+    folders: Object.fromEntries((view.folders || []).map((f) => [f.id, [f.count, f.back]])),
   };
 }
 
@@ -211,7 +523,7 @@ function moveItem(home, id, fromStatus, toStatus, update) {
 
 function resolveItem(home, id, outcome, note, by = 'you') {
   return moveItem(home, id, 'open', 'resolved', (cur, now) => {
-    Object.assign(cur, { status: outcome, note: note || '', resolved: now, resolved_by: by });
+    Object.assign(cur, { status: outcome, note: note || '', resolved: now, resolved_by: by, folder: RESOLVED_FOLDER[outcome] || 'archived' });
     cur.history.push({ at: now, what: `${outcome} by ${by}${note ? `: ${note}` : ''}` });
   });
 }
@@ -219,6 +531,7 @@ function resolveItem(home, id, outcome, note, by = 'you') {
 function reopenItem(home, id, by = 'you') {
   return moveItem(home, id, 'resolved', 'open', (cur, now) => {
     cur.status = 'open';
+    cur.folder = '';
     delete cur.resolved;
     cur.history.push({ at: now, what: `reopened by ${by}` });
   });
@@ -294,4 +607,6 @@ module.exports = {
   STATE_ORDER, defaultHome, readJson, readDir, safeName, isoNow, parseIso, age, cleanPath, pathKey,
   resolveLink, effectiveState, buildView, summarize, globToRegex, listDocs, moveItem, resolveItem,
   reopenItem, installCore, versionOf, colorId, fillTemplate, badgeText,
+  PRIORITIES, BUILTIN_FOLDERS, INBOX, todayIso, parseDate, loadFolders, findFolder, folderOf, parseField, applyFields,
+  itemState, itemFlags, itemOrder, folderCounts, folderItems, moveToFolder, linkItem, editItem, parseFieldSpec, addFolder, slug,
 };

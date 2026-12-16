@@ -74,10 +74,14 @@ test('the extension activates and draws every view', async () => {
   process.env.WAITING_ON_YOU_HOME = home;
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const write = (rel, obj) => { fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true }); fs.writeFileSync(path.join(home, rel), JSON.stringify(obj)); };
-  write('config.json', { version: 1, projects: [{ name: 'Shop', root: '/w/shop', docs: { Plans: 'plans/*.md' } }] });
+  write('config.json', { version: 1, projects: [{ name: 'Shop', root: '/w/shop', docs: { Plans: 'plans/*.md' } }],
+    folders: [{ id: 'vendor', name: 'Vendor', color: 'purple', fields: [{ key: 'eta', label: 'ETA', type: 'date' }] }] });
   write('sessions/s1.json', { id: 's1', tool: 'claude-code', project: 'Shop', root: '/w/shop', cwd: '/w/shop', label: 'main', title: 'fix it', state: 'waiting', since: now, updated: now, last_message: 'hi' });
   write('sessions/s2.json', { id: 's2', tool: 'codex', project: 'Shop', root: '/w/shop', cwd: '/w/shop/wt', label: 'wt', title: '', state: 'permission', permission: 'Bash: ls', since: now, updated: now });
   write('items/open/i1.json', { id: 'i1', key: 'k1', project: 'Shop', session: 's1', kind: 'approval', title: 'Ship it?', refs: ['#3'], created: now, updated: now, status: 'open', history: [] });
+  write('items/open/i3.json', { id: 'i3', project: 'Shop', session: 's1', kind: 'review', title: 'Later', created: now, updated: now, status: 'open', folder: 'delayed', fields: { delayed: { delayed_to: '2999-01-01' } }, history: [] });
+  write('items/open/i4.json', { id: 'i4', project: 'Shop', session: 's1', kind: 'answer', title: 'Parts', created: now, updated: now, status: 'open', folder: 'vendor', fields: { vendor: { eta: '2026-12-20' } }, priority: 'high', due: '2000-01-01', depends_on: ['k1'], history: [] });
+  write('items/resolved/i5.json', { id: 'i5', project: 'Shop', session: 's1', kind: 'action', title: 'Old', created: now, updated: now, resolved: now, status: 'done', folder: 'done', fields: { done: { note: 'ok' } }, history: [] });
   write('items/open/i2.json', { id: 'i2', key: '', project: 'Shop', session: '', kind: 'action', title: 'No session', refs: [], created: now, updated: now, status: 'open', history: [] });
 
   const ext = require('../extension.js');
@@ -98,9 +102,22 @@ test('the extension activates and draws every view', async () => {
     settings['style.need.description'] = '[{kind}] {age}';
     settings['style.project.emphasis'] = true;
     const project = walk(trees['waitingOnYou.needs']).find((r) => r.kind === 'project');
-    assert.strictEqual(project.treeItem.label.label, 'Shop (3)');
+    assert.strictEqual(project.treeItem.label.label, 'Shop (4)');
     for (const [id, provider] of Object.entries(trees)) if (id !== 'decorations' && provider.getChildren) walk(provider);
     assert.ok(commands['waitingOnYou.editStyle'], 'the appearance command is registered');
+    const folderRows = walk(trees['waitingOnYou.folders']);
+    const names = folderRows.filter((r) => r.kind === 'folder').map((r) => r.folder.id);
+    assert.deepStrictEqual(names, ['delayed', 'done', 'archived', 'vendor']);
+    const inFolders = folderRows.filter((r) => r.kind === 'item').map((r) => r.it.id).sort();
+    assert.deepStrictEqual(inFolders, ['i3', 'i4', 'i5']);
+    settings.layout = 'projects/sessions/needs';
+    const parts = walk(trees['waitingOnYou.needs']).find((r) => r.kind === 'item' && r.it.id === 'i4');
+    assert.match(parts.treeItem.description, /Vendor/);
+    assert.match(parts.treeItem.description, /overdue 2000-01-01/);
+    assert.match(parts.treeItem.description, /blocked/);
+    for (const id of ['waitingOnYou.moveToFolder', 'waitingOnYou.delay', 'waitingOnYou.archive', 'waitingOnYou.restore', 'waitingOnYou.newFolder']) {
+      assert.ok(commands[id], `${id} is registered`);
+    }
   } finally {
     for (const s of context.subscriptions) if (s && s.dispose) s.dispose();
     ext.deactivate();
