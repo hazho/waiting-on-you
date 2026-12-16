@@ -93,6 +93,7 @@ test('the extension activates and draws every view', async () => {
       if (layout !== 'needs') assert.ok(kinds.includes('project'), `${layout}: projects are drawn`);
       for (const r of rows) if (r.treeItem.resourceUri) trees.decorations.provideFileDecoration(r.treeItem.resourceUri);
     }
+    settings.layout = 'projects/sessions/needs';
     settings['style.project.label'] = '{name} ({count})';
     settings['style.need.description'] = '[{kind}] {age}';
     settings['style.project.emphasis'] = true;
