@@ -7,3 +7,6 @@ __pycache__/
 vscode/python/
 vscode/LICENSE
 vscode/CHANGELOG.md
+# local-only notes, never committed
+CLAUDE.local.md
+.private/

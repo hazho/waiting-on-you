@@ -2,6 +2,8 @@
 
 Issues and pull requests are welcome.
 
+Coding agents: read [AGENTS.md](AGENTS.md) first (Claude Code loads it through `CLAUDE.md`).
+
 ## Layout
 
 | Path | What |
