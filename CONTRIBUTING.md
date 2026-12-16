@@ -25,7 +25,7 @@ Coding agents: read [AGENTS.md](AGENTS.md) first (Claude Code loads it through `
 
 ```sh
 python -m unittest discover -s tests -v
-python tests/parity_fixture.py /tmp/parity && PARITY_DIR=/tmp/parity node --test vscode/test/
+python tests/parity_fixture.py /tmp/parity && PARITY_DIR=/tmp/parity node --test vscode/test/model.test.js vscode/test/extension.test.js
 python scripts/build_vsix.py          # dist/waiting-on-you-<version>.vsix
 ```
 

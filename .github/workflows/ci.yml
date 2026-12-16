@@ -43,7 +43,7 @@ jobs:
       - name: Parity fixture (the view the Python side builds)
         run: python tests/parity_fixture.py "$RUNNER_TEMP/parity"
       - name: JavaScript tests
-        run: node --test vscode/test/model.test.js
+        run: node --test vscode/test/model.test.js vscode/test/extension.test.js
         env:
           PARITY_DIR: ${{ runner.temp }}/parity
       - name: Syntax check

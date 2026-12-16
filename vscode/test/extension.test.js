@@ -1,0 +1,108 @@
+'use strict';
+// node --test vscode/test/extension.test.js
+// Loads the real extension.js against a small stub of the VS Code API, activates it on a temporary
+// store, and builds every row of every view in each layout. A function that is called but not
+// defined, or any other error while drawing, fails here instead of in the user's editor.
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const Module = require('module');
+
+const settings = {};
+const trees = {};
+const commands = {};
+
+class EventEmitter { constructor() { this.event = () => ({ dispose() {} }); } fire() {} dispose() {} }
+class TreeItem { constructor(label, collapsibleState) { this.label = label; this.collapsibleState = collapsibleState; } }
+class ThemeIcon { constructor(id, color) { this.id = id; this.color = color; } }
+class ThemeColor { constructor(id) { this.id = id; } }
+class MarkdownString { constructor(value = '') { this.value = value; } appendMarkdown(s) { this.value += s; return this; } }
+class FileDecoration { constructor(badge, tooltip, color) { Object.assign(this, { badge, tooltip, color }); } }
+const Uri = {
+  file: (p) => ({ scheme: 'file', fsPath: p, path: p, toString: () => `file://${p}` }),
+  parse: (s) => ({ scheme: s.split(':')[0], path: s.slice(s.indexOf(':') + 1), toString: () => s }),
+  from: (c) => ({ ...c, toString: () => `${c.scheme}:${c.path}?${c.query || ''}` }),
+};
+const disposable = { dispose() {} };
+const vscode = {
+  EventEmitter, TreeItem, ThemeIcon, ThemeColor, MarkdownString, FileDecoration, Uri,
+  TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+  StatusBarAlignment: { Left: 1, Right: 2 },
+  Range: class { constructor(...a) { this.a = a; } },
+  window: {
+    createTreeView: (id, opts) => { trees[id] = opts.treeDataProvider; return { badge: undefined, dispose() {} }; },
+    createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
+    createOutputChannel: () => ({ appendLine() {}, show() {}, dispose() {} }),
+    registerFileDecorationProvider: (p) => { trees.decorations = p; return disposable; },
+    showInformationMessage: () => Promise.resolve(undefined),
+    showWarningMessage: () => Promise.resolve(undefined),
+    showErrorMessage: () => Promise.resolve(undefined),
+    state: { focused: false },
+  },
+  workspace: {
+    getConfiguration: () => ({ get: (k) => settings[k] }),
+    registerTextDocumentContentProvider: () => disposable,
+    onDidChangeConfiguration: () => disposable,
+    workspaceFolders: [],
+  },
+  commands: {
+    registerCommand: (id, fn) => { commands[id] = fn; return disposable; },
+    executeCommand: () => Promise.resolve(undefined),
+  },
+  env: { clipboard: { writeText: () => Promise.resolve() }, openExternal: () => Promise.resolve(true) },
+};
+
+const realLoad = Module._load;
+Module._load = function load(request, ...rest) { return request === 'vscode' ? vscode : realLoad.call(this, request, ...rest); };
+
+function walk(provider, node, depth = 0) {
+  const rows = [];
+  for (const child of provider.getChildren(node) || []) {
+    const ti = provider.getTreeItem(child);
+    assert.ok(ti && ti.label !== undefined, 'every row has a label');
+    rows.push(child);
+    if (depth < 4 && ti.collapsibleState) rows.push(...walk(provider, child, depth + 1));
+  }
+  return rows;
+}
+
+test('the extension activates and draws every view', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-ext-'));
+  process.env.WAITING_ON_YOU_HOME = home;
+  const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const write = (rel, obj) => { fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true }); fs.writeFileSync(path.join(home, rel), JSON.stringify(obj)); };
+  write('config.json', { version: 1, projects: [{ name: 'Shop', root: '/w/shop', docs: { Plans: 'plans/*.md' } }] });
+  write('sessions/s1.json', { id: 's1', tool: 'claude-code', project: 'Shop', root: '/w/shop', cwd: '/w/shop', label: 'main', title: 'fix it', state: 'waiting', since: now, updated: now, last_message: 'hi' });
+  write('sessions/s2.json', { id: 's2', tool: 'codex', project: 'Shop', root: '/w/shop', cwd: '/w/shop/wt', label: 'wt', title: '', state: 'permission', permission: 'Bash: ls', since: now, updated: now });
+  write('items/open/i1.json', { id: 'i1', key: 'k1', project: 'Shop', session: 's1', kind: 'approval', title: 'Ship it?', refs: ['#3'], created: now, updated: now, status: 'open', history: [] });
+  write('items/open/i2.json', { id: 'i2', key: '', project: 'Shop', session: '', kind: 'action', title: 'No session', refs: [], created: now, updated: now, status: 'open', history: [] });
+
+  const ext = require('../extension.js');
+  const context = { subscriptions: [], extensionPath: path.join(__dirname, '..') };
+  ext.activate(context);
+  try {
+    for (const layout of ['projects/sessions/needs', 'projects/needs', 'needs']) {
+      settings.layout = layout;
+      const rows = walk(trees['waitingOnYou.needs']);
+      const kinds = rows.map((r) => r.kind);
+      assert.ok(kinds.includes('item'), `${layout}: needs are drawn`);
+      assert.ok(kinds.includes('session'), `${layout}: the permission session is drawn`);
+      if (layout !== 'needs') assert.ok(kinds.includes('project'), `${layout}: projects are drawn`);
+      for (const r of rows) if (r.treeItem.resourceUri) trees.decorations.provideFileDecoration(r.treeItem.resourceUri);
+    }
+    settings.layout = 'projects/sessions/needs';
+    settings['style.project.label'] = '{name} ({count})';
+    settings['style.need.description'] = '[{kind}] {age}';
+    settings['style.project.emphasis'] = true;
+    const project = walk(trees['waitingOnYou.needs']).find((r) => r.kind === 'project');
+    assert.strictEqual(project.treeItem.label.label, 'Shop (3)');
+    for (const [id, provider] of Object.entries(trees)) if (id !== 'decorations' && provider.getChildren) walk(provider);
+    assert.ok(commands['waitingOnYou.editStyle'], 'the appearance command is registered');
+  } finally {
+    for (const s of context.subscriptions) if (s && s.dispose) s.dispose();
+    ext.deactivate();
+  }
+});

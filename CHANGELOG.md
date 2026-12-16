@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- VS Code: projects, sessions and needs look different by default (coloured project label and icon, count badge). Each layer's icon, colour, label and description is a setting (`waitingOnYou.style.*`), with `{placeholder}` templates; `waitingOnYou.layout` groups the tree three ways; new command "Customize appearance..." (#2).
+
 ## 0.1.0
 
 First public version.

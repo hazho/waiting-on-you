@@ -35,6 +35,42 @@ function storeHome() { return setting('home', m.defaultHome()); }
 function sessionTitle(s) { return `${s.label || '?'}${s.title ? `: ${s.title}` : ''}`; }
 function toolOf(s) { return s.tool || 'claude-code'; }
 
+// ------------------------------------------------------------------ appearance (settings waitingOnYou.style.* and .layout)
+
+const NODE_SCHEME = 'waiting-on-you-node';
+const COLLAPSE = vscode.TreeItemCollapsibleState;
+
+function style(layer, key, fallback) { return setting(`style.${layer}.${key}`, fallback); }
+
+function themeIcon(name, color) {
+  const c = m.colorId(color);
+  return new vscode.ThemeIcon(name || 'circle-outline', c ? new vscode.ThemeColor(c) : undefined);
+}
+
+// The label colour and the badge come from a FileDecoration on a node URI. The URI carries both
+// values, so the provider keeps no state, and VS Code asks again whenever a value changes.
+function decorate(ti, kind, id, color, badge) {
+  const c = m.colorId(color);
+  if (!c && !badge) return;
+  const q = new URLSearchParams();
+  if (c) q.set('color', c);
+  if (badge) q.set('badge', badge);
+  ti.resourceUri = vscode.Uri.from({ scheme: NODE_SCHEME, path: `/${kind}/${encodeURIComponent(id)}`, query: q.toString() });
+}
+
+class NodeDecorations {
+  provideFileDecoration(uri) {
+    if (uri.scheme !== NODE_SCHEME) return undefined;
+    const q = new URLSearchParams(uri.query);
+    const color = q.get('color');
+    return new vscode.FileDecoration(q.get('badge') || undefined, undefined, color ? new vscode.ThemeColor(color) : undefined);
+  }
+}
+
+function labelOf(text, emphasis) {
+  return emphasis ? { label: text, highlights: [[0, text.length]] } : text;
+}
+
 // ------------------------------------------------------------------ tree: waiting on you
 
 function sessionTooltip(s, state) {
@@ -55,24 +91,39 @@ function itemTooltip(it) {
 }
 
 function projectNode(p) {
-  const ti = new vscode.TreeItem(p.name, vscode.TreeItemCollapsibleState.Expanded);
+  const values = { name: p.name, count: p.count, root: m.cleanPath(p.root) };
+  const color = style('project', 'color', 'waitingOnYou.projectForeground');
+  const text = m.fillTemplate(style('project', 'label', '{name}'), values) || p.name;
+  const ti = new vscode.TreeItem(labelOf(text, style('project', 'emphasis', false)),
+    style('project', 'expanded', true) ? COLLAPSE.Expanded : COLLAPSE.Collapsed);
   ti.id = `project:${p.name}`;
-  ti.description = p.count ? `${p.count} waiting` : '';
-  ti.tooltip = m.cleanPath(p.root);
-  ti.iconPath = new vscode.ThemeIcon('root-folder');
+  ti.description = p.count ? m.fillTemplate(style('project', 'description', '{count} waiting'), values) : '';
+  ti.tooltip = `${p.name} · ${m.cleanPath(p.root)}${p.count ? ` · ${p.count} waiting on you` : ''}`;
+  ti.iconPath = themeIcon(style('project', 'icon', 'folder-library'), color);
+  decorate(ti, 'project', p.name, color, style('project', 'badge', true) && p.count ? m.badgeText(p.count) : '');
   ti.contextValue = 'project';
   return { kind: 'project', p, treeItem: ti };
 }
 
-function sessionNode(p, e) {
+// where: 'tree' (under its project), 'project' (projects > needs) or 'flat' (one list)
+function sessionNode(p, e, where = 'tree') {
   const s = e.session;
-  const ti = new vscode.TreeItem(sessionTitle(s),
-    e.items.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
-  ti.id = `session:${s.id || `none:${p.name}`}`;
   const tool = s.id && toolOf(s) !== 'claude-code' ? ` · ${TOOL_TEXT[toolOf(s)] || toolOf(s)}` : '';
-  ti.description = e.state === 'none' ? '' : `${STATE_TEXT[e.state] || e.state} ${m.age(s.since)}${tool}`;
-  ti.iconPath = new vscode.ThemeIcon(STATE_ICON[e.state] || 'circle-outline',
-    e.state === 'permission' ? new vscode.ThemeColor('list.warningForeground') : undefined);
+  const values = {
+    label: s.label || '?', title: s.title || '', state: STATE_TEXT[e.state] || e.state, age: m.age(s.since),
+    tool, count: e.items.length, project: p.name,
+  };
+  const permission = e.state === 'permission';
+  const color = permission ? 'waitingOnYou.permissionForeground' : style('session', 'color', '');
+  const text = m.fillTemplate(style('session', 'label', '{label}: {title}'), values) || values.label;
+  const nested = where === 'tree' && e.items.length;
+  const ti = new vscode.TreeItem(text, nested ? COLLAPSE.Expanded : COLLAPSE.None);
+  ti.id = `session:${s.id || `none:${p.name}`}`;
+  let description = e.state === 'none' ? '' : m.fillTemplate(style('session', 'description', '{state} {age}{tool}'), values);
+  if (where === 'flat') description = m.fillTemplate('{d} · {project}', { d: description, project: p.name });
+  ti.description = description;
+  ti.iconPath = themeIcon(STATE_ICON[e.state] || 'circle-outline', color);
+  decorate(ti, 'session', s.id || `none:${p.name}`, color, '');
   ti.contextValue = s.id ? 'session' : 'orphan';
   const node = { kind: 'session', p, e, treeItem: ti };
   if (s.id) {
@@ -82,16 +133,36 @@ function sessionNode(p, e) {
   return node;
 }
 
-function itemNode(p, e, it) {
-  const ti = new vscode.TreeItem(it.title || '(no title)', vscode.TreeItemCollapsibleState.None);
+function itemNode(p, e, it, where = 'tree') {
+  const icons = { ...KIND_ICON, ...(style('need', 'icons', {}) || {}) };
+  const values = {
+    title: it.title || '(no title)', kind: it.kind, age: m.age(it.created), key: it.key || it.id,
+    refs: (it.refs || []).join(', '), session: e.session.label || 'no session', project: p.name,
+  };
+  const color = style('need', 'color', '');
+  const text = m.fillTemplate(style('need', 'label', '{title}'), values) || values.title;
+  const ti = new vscode.TreeItem(text, COLLAPSE.None);
   ti.id = `item:${it.id}`;
-  ti.description = `${it.kind} · ${m.age(it.created)}`;
-  ti.iconPath = new vscode.ThemeIcon(KIND_ICON[it.kind] || 'circle-outline');
+  const template = style('need', 'description', '{kind} · {age}');
+  let description = m.fillTemplate(template, values);
+  if (where === 'project' && !template.includes('{session}')) description = m.fillTemplate('{d} · {session}', { d: description, session: values.session });
+  if (where === 'flat' && !template.includes('{project}')) description = m.fillTemplate('{d} · {project} / {session}', { d: description, project: p.name, session: values.session });
+  ti.description = description;
+  ti.iconPath = themeIcon(icons[it.kind] || 'circle-outline', color);
+  decorate(ti, 'need', it.id, color, '');
   ti.contextValue = it.refs && it.refs.length ? 'item-refs' : 'item';
   ti.tooltip = itemTooltip(it);
   const node = { kind: 'item', p, e, it, treeItem: ti };
   ti.command = { command: 'waitingOnYou.showItem', title: 'Show need', arguments: [node] };
   return node;
+}
+
+// A project's sessions and needs as one list: sessions on a permission prompt, then every need.
+function flatChildren(p, where) {
+  const out = [];
+  for (const e of p.sessions) if (e.state === 'permission') out.push(sessionNode(p, e, where));
+  for (const e of p.sessions) for (const it of e.items) out.push(itemNode(p, e, it, where));
+  return out;
 }
 
 class NeedsProvider {
@@ -105,16 +176,21 @@ class NeedsProvider {
   getChildren(node) {
     const view = this.state.view;
     if (!view || !view.known) return []; // nothing recorded yet: the welcome text shows
+    const layout = setting('layout', 'projects/sessions/needs');
     if (!node) {
       if (!view.projects.length) {
         const ti = new vscode.TreeItem('Nothing waits on you');
         ti.iconPath = new vscode.ThemeIcon('check');
         return [{ kind: 'empty', treeItem: ti }];
       }
+      if (layout === 'needs') return view.projects.flatMap((p) => flatChildren(p, 'flat'));
       return view.projects.map(projectNode);
     }
-    if (node.kind === 'project') return node.p.sessions.map((e) => sessionNode(node.p, e));
-    if (node.kind === 'session') return node.e.items.map((it) => itemNode(node.p, node.e, it));
+    if (node.kind === 'project') {
+      if (layout === 'projects/needs') return flatChildren(node.p, 'project');
+      return node.p.sessions.map((e) => sessionNode(node.p, e));
+    }
+    if (node.kind === 'session' && layout === 'projects/sessions/needs') return node.e.items.map((it) => itemNode(node.p, node.e, it));
     return [];
   }
 }
@@ -317,7 +393,8 @@ function activate(context) {
   status.name = 'Waiting On You';
   status.command = 'waitingOnYou.focus';
   context.subscriptions.push(needsView, docsView, status, output,
-    vscode.workspace.registerTextDocumentContentProvider(SCHEME, previews));
+    vscode.workspace.registerTextDocumentContentProvider(SCHEME, previews),
+    vscode.window.registerFileDecorationProvider(new NodeDecorations()));
 
   const bundledCore = path.join(context.extensionPath, 'python', 'waiting_on_you.py');
   const placeCore = () => {
@@ -452,6 +529,7 @@ function activate(context) {
 
   const reg = (id, fn) => context.subscriptions.push(vscode.commands.registerCommand(id, fn));
   reg('waitingOnYou.refresh', () => refresh());
+  reg('waitingOnYou.editStyle', () => vscode.commands.executeCommand('workbench.action.openSettings', '@ext:hazho.waiting-on-you style layout'));
   reg('waitingOnYou.refreshDocs', () => docs.fire());
   reg('waitingOnYou.focus', () => vscode.commands.executeCommand('workbench.view.extension.waitingOnYou'));
   reg('waitingOnYou.openStore', () => vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(path.join(storeHome(), 'sessions'))));

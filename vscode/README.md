@@ -39,6 +39,8 @@ Everything stays in `~/.waiting-on-you` on your computer: no server, no account,
 
 ## Settings
 
+Run **Waiting On You: Customize appearance...** to open them.
+
 | Setting | Default | |
 |---|---|---|
 | `waitingOnYou.home` | `~/.waiting-on-you` | the store folder |
@@ -46,5 +48,7 @@ Everything stays in `~/.waiting-on-you` on your computer: no server, no account,
 | `waitingOnYou.idleHours` | 12 | how long an idle session shows |
 | `waitingOnYou.statusBar` | on | "N waiting" in the status bar |
 | `waitingOnYou.notify` | on | a notice for each new need |
+| `waitingOnYou.layout` | projects/sessions/needs | how the tree is grouped (or projects/needs, or one list) |
+| `waitingOnYou.style.project.*`, `.session.*`, `.need.*` | | icon, colour, label and description of each layer (templates with `{placeholders}`) |
 
 Source, terminal use and the store format: [github.com/hazho/waiting-on-you](https://github.com/hazho/waiting-on-you). MIT license.

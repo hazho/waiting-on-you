@@ -58,6 +58,26 @@ test('installCore keeps a newer copy', () => {
   assert.strictEqual(fs.readFileSync(dst, 'utf8'), '__version__ = "0.2.0"\n');
 });
 
+test('templates drop separators next to empty values', () => {
+  assert.strictEqual(m.fillTemplate('{label}: {title}', { label: 'main', title: '' }), 'main');
+  assert.strictEqual(m.fillTemplate('{label}: {title}', { label: 'main', title: 'fix it' }), 'main: fix it');
+  assert.strictEqual(m.fillTemplate('{kind} · {age}', { kind: '', age: '4m' }), '4m');
+  assert.strictEqual(m.fillTemplate('{state} {age}{tool}', { state: 'idle', age: '2m', tool: ' · Codex' }), 'idle 2m · Codex');
+  assert.strictEqual(m.fillTemplate('{name} ({count})', { name: 'Shop', count: '' }), 'Shop');
+  assert.strictEqual(m.fillTemplate('{count} waiting', { count: 3 }), '3 waiting');
+  assert.strictEqual(m.fillTemplate('[{unknown}] {title}', { title: 'x' }), 'x');
+});
+
+test('colours and badges', () => {
+  assert.strictEqual(m.colorId('Blue'), 'charts.blue');
+  assert.strictEqual(m.colorId('errorForeground'), 'errorForeground');
+  assert.strictEqual(m.colorId(''), '');
+  assert.strictEqual(m.colorId('none'), '');
+  assert.strictEqual(m.badgeText(0), '');
+  assert.strictEqual(m.badgeText(7), '7');
+  assert.strictEqual(m.badgeText(250), '99');
+});
+
 test('same view as the Python side', { skip: !process.env.PARITY_DIR && 'PARITY_DIR not set' }, () => {
   const dir = process.env.PARITY_DIR;
   const expected = JSON.parse(fs.readFileSync(path.join(dir, 'expected.json'), 'utf8'));

@@ -101,6 +101,14 @@ The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` know
 
 In VS Code: click a session to read its last message; the open icon opens it in Claude Code; **Reply** opens it with "Re ..." typed in; **Done**, **Dismiss** and **Undo** on each need. Codex sessions get their `codex resume` command copied.
 
+## Appearance (VS Code)
+
+Projects, sessions and needs look different by default: a project row has a coloured label and icon and a count badge; a session shows its state icon; a need shows its kind icon and a muted description. Run **Waiting On You: Customize appearance...** (also on the view's title bar) to change it:
+
+- `waitingOnYou.layout`: `projects/sessions/needs` (default), `projects/needs`, or `needs` (one list).
+- `waitingOnYou.style.project.*`, `.session.*`, `.need.*`: the icon, colour, label and description of each layer. Labels and descriptions are templates, for example `{name}` and `{count} waiting` for a project, or `{kind} · {age}` for a need.
+- Colours take a name (`red`, `orange`, `yellow`, `green`, `blue`, `purple`, `gray`, `none`) or a theme colour id. For an exact colour, set `waitingOnYou.projectForeground` or `waitingOnYou.permissionForeground` in `workbench.colorCustomizations`.
+
 ## Projects
 
 Without a project, each session's folder is its own project. To group the sessions of one repository and its worktrees, and to give the views links and docs:

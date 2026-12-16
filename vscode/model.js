@@ -251,8 +251,47 @@ function installCore(home, bundled) {
   return dst;
 }
 
+// ------------------------------------------------------------------ appearance helpers
+
+// Friendly colour names for settings and folders; anything else is taken as a VS Code theme colour id.
+const COLOR_NAMES = {
+  red: 'charts.red', orange: 'charts.orange', yellow: 'charts.yellow', green: 'charts.green',
+  blue: 'charts.blue', purple: 'charts.purple', gray: 'disabledForeground', grey: 'disabledForeground',
+};
+function colorId(color) {
+  if (!color) return '';
+  const c = String(color).trim();
+  if (c.toLowerCase() === 'none') return '';
+  return COLOR_NAMES[c.toLowerCase()] || c;
+}
+
+// Fills {placeholders}. A literal made only of separators (": ", " · ", "(", ...) next to an empty
+// value is dropped, so "{label}: {title}" with no title reads "main", not "main: ".
+function fillTemplate(template, values) {
+  const parts = String(template || '').split(/(\{\w+\})/);
+  const out = parts.map((part, i) => {
+    if (i % 2 === 0) return part;
+    const v = values[part.slice(1, -1)];
+    return v === undefined || v === null ? '' : String(v);
+  });
+  for (let i = 0; i < parts.length; i += 2) {
+    const lit = out[i];
+    if (!lit.trim() || !/^[\s·|:,;/()\[\]-]+$/.test(lit)) continue;
+    const prevEmpty = i > 0 && out[i - 1] === '';
+    const nextEmpty = i < parts.length - 1 && out[i + 1] === '';
+    if (prevEmpty || nextEmpty) out[i] = '';
+  }
+  return out.join('').replace(/\s+/g, ' ').trim();
+}
+
+function badgeText(n) {
+  const v = Number(n) || 0;
+  if (v <= 0) return '';
+  return v > 99 ? '99' : String(v);
+}
+
 module.exports = {
   STATE_ORDER, defaultHome, readJson, readDir, safeName, isoNow, parseIso, age, cleanPath, pathKey,
   resolveLink, effectiveState, buildView, summarize, globToRegex, listDocs, moveItem, resolveItem,
-  reopenItem, installCore, versionOf,
+  reopenItem, installCore, versionOf, colorId, fillTemplate, badgeText,
 };
