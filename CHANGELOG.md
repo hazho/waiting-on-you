@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2
+
+- VS Code: the sidebar has three sections again: **Waiting On You**, **Folders (categories)** and **Project Docs** (#15). The extension says once that folders have their own section, with a button that shows it (VS Code can keep a section added by an update hidden until the window reloads).
+- A project in the list with no docs set up shows a tip row, "Add project docs for <project>" (#16). It does not count. Its actions: ask the agent (or start a chat in the project's folder when it has none), set the docs up yourself, or turn the tip off (`project add ... --docs-reminder off`). The CLI `list` shows it too.
+
 ## 0.2.1
 
 - VS Code: folders are now a **Folders** group at the end of the "Waiting on you" tree, so they show without a second sidebar section (#7). `waitingOnYou.showFolders` hides the group.

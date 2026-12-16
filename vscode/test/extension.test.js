@@ -77,6 +77,7 @@ test('the extension activates and draws every view', async () => {
   write('config.json', { version: 1, projects: [{ name: 'Shop', root: '/w/shop', docs: { Plans: 'plans/*.md' } }],
     folders: [{ id: 'vendor', name: 'Vendor', color: 'purple', fields: [{ key: 'eta', label: 'ETA', type: 'date' }] }] });
   write('sessions/s1.json', { id: 's1', tool: 'claude-code', project: 'Shop', root: '/w/shop', cwd: '/w/shop', label: 'main', title: 'fix it', state: 'waiting', since: now, updated: now, last_message: 'hi' });
+  write('sessions/s3.json', { id: 's3', tool: 'claude-code', project: 'Blog', root: '/w/blog', cwd: '/w/blog', label: 'main', title: 'draft', state: 'waiting', since: now, updated: now });
   write('sessions/s2.json', { id: 's2', tool: 'codex', project: 'Shop', root: '/w/shop', cwd: '/w/shop/wt', label: 'wt', title: '', state: 'permission', permission: 'Bash: ls', since: now, updated: now });
   write('items/open/i1.json', { id: 'i1', key: 'k1', project: 'Shop', session: 's1', kind: 'approval', title: 'Ship it?', refs: ['#3'], created: now, updated: now, status: 'open', history: [] });
   write('items/open/i3.json', { id: 'i3', project: 'Shop', session: 's1', kind: 'review', title: 'Later', created: now, updated: now, status: 'open', folder: 'delayed', fields: { delayed: { delayed_to: '2999-01-01' } }, history: [] });
@@ -85,7 +86,9 @@ test('the extension activates and draws every view', async () => {
   write('items/open/i2.json', { id: 'i2', key: '', project: 'Shop', session: '', kind: 'action', title: 'No session', refs: [], created: now, updated: now, status: 'open', history: [] });
 
   const ext = require('../extension.js');
-  const context = { subscriptions: [], extensionPath: path.join(__dirname, '..') };
+  const memento = new Map();
+  const context = { subscriptions: [], extensionPath: path.join(__dirname, '..'),
+    globalState: { get: (k) => memento.get(k), update: (k, v) => { memento.set(k, v); return Promise.resolve(); } } };
   ext.activate(context);
   try {
     for (const layout of ['projects/sessions/needs', 'projects/needs', 'needs']) {
@@ -105,21 +108,26 @@ test('the extension activates and draws every view', async () => {
     assert.strictEqual(project.treeItem.label.label, 'Shop (4)');
     for (const [id, provider] of Object.entries(trees)) if (id !== 'decorations' && provider.getChildren) walk(provider);
     assert.ok(commands['waitingOnYou.editStyle'], 'the appearance command is registered');
-    assert.strictEqual(trees['waitingOnYou.folders'], undefined, 'no separate Folders view');
+    assert.ok(trees['waitingOnYou.folders'], 'Folders (categories) is its own view');
+    assert.strictEqual(memento.get('foldersSectionShown'), true, 'the one-time notice was given');
     settings.layout = 'projects/sessions/needs';
-    const all = walk(trees['waitingOnYou.needs']);
-    const group = all.find((r) => r.kind === 'folders');
-    assert.ok(group, 'the Folders group is in the main tree');
-    assert.match(group.treeItem.description, /Delayed 1/);
-    const folderRows = all.filter((r) => r.kind === 'folder' || (r.kind === 'item' && r.treeItem.id.startsWith('fitem:')));
+    assert.ok(!walk(trees['waitingOnYou.needs']).some((r) => r.kind === 'folder'), 'no folders in the main tree');
+    const folderRows = walk(trees['waitingOnYou.folders']);
+    assert.match(folderRows.find((r) => r.kind === 'folder' && r.folder.id === 'delayed').treeItem.description, /^1/);
     const names = folderRows.filter((r) => r.kind === 'folder').map((r) => r.folder.id);
     assert.deepStrictEqual(names, ['delayed', 'done', 'archived', 'vendor']);
     const inFolders = folderRows.filter((r) => r.kind === 'item').map((r) => r.it.id).sort();
     const vendorIcon = folderRows.find((r) => r.kind === 'folder' && r.folder.id === 'vendor').treeItem.iconPath;
     assert.strictEqual(vendorIcon.id, 'symbol-folder', 'the folder icon is not the file-icon theme one');
-    settings.showFolders = false;
-    assert.ok(!walk(trees['waitingOnYou.needs']).some((r) => r.kind === 'folders'), 'showFolders hides the group');
-    settings.showFolders = undefined;
+    for (const layout of ['projects/sessions/needs', 'projects/needs', 'needs']) {
+      settings.layout = layout;
+      const reminders = walk(trees['waitingOnYou.needs']).filter((r) => r.kind === 'reminder');
+      assert.deepStrictEqual(reminders.map((r) => r.r.id), ['docs:Blog'], `${layout}: one reminder, for Blog (Shop has docs)`);
+    }
+    settings.layout = 'projects/sessions/needs';
+    for (const id of ['waitingOnYou.docsReminder', 'waitingOnYou.docsAskAgent', 'waitingOnYou.docsSetUp', 'waitingOnYou.docsReminderOff', 'waitingOnYou.showFolders']) {
+      assert.ok(commands[id], `${id} is registered`);
+    }
     assert.deepStrictEqual(inFolders, ['i3', 'i4', 'i5']);
     settings.layout = 'projects/sessions/needs';
     const parts = walk(trees['waitingOnYou.needs']).find((r) => r.kind === 'item' && r.it.id === 'i4');

@@ -163,8 +163,22 @@ function itemNode(p, e, it, where = 'tree') {
 }
 
 // A project's sessions and needs as one list: sessions on a permission prompt, then every need.
+// The "Add project docs" reminder: a tip row under its project; it does not count as waiting.
+function reminderNode(p, r, where = 'tree') {
+  const ti = new vscode.TreeItem(r.title, COLLAPSE.None);
+  ti.id = `reminder:${r.id}`;
+  ti.description = where === 'flat' ? `tip · ${p.name}` : 'tip · not counted';
+  ti.iconPath = themeIcon('lightbulb', 'charts.yellow');
+  ti.tooltip = `${p.name} has no project docs set up, so the Project Docs section has nothing to list for it.\n`
+    + 'Click: ask the agent, set them up yourself, or turn this reminder off for this project.';
+  ti.contextValue = 'docs-reminder';
+  const node = { kind: 'reminder', p, r, treeItem: ti };
+  ti.command = { command: 'waitingOnYou.docsReminder', title: 'Add project docs', arguments: [node] };
+  return node;
+}
+
 function flatChildren(p, where) {
-  const out = [];
+  const out = (p.reminders || []).map((r) => reminderNode(p, r, where));
   for (const e of p.sessions) if (e.state === 'permission') out.push(sessionNode(p, e, where));
   for (const e of p.sessions) for (const it of e.items) out.push(itemNode(p, e, it, where));
   return out;
@@ -193,13 +207,11 @@ class NeedsProvider {
       } else {
         top = view.projects.map(projectNode);
       }
-      return setting('showFolders', true) ? top.concat([foldersGroupNode(view)]) : top;
+      return top;
     }
-    if (node.kind === 'folders') return folderNodes(view);
-    if (node.kind === 'folder') return folderChildren(node.folder);
     if (node.kind === 'project') {
       if (layout === 'projects/needs') return flatChildren(node.p, 'project');
-      return node.p.sessions.map((e) => sessionNode(node.p, e));
+      return (node.p.reminders || []).map((r) => reminderNode(node.p, r)).concat(node.p.sessions.map((e) => sessionNode(node.p, e)));
     }
     if (node.kind === 'session' && layout === 'projects/sessions/needs') return node.e.items.map((it) => itemNode(node.p, node.e, it));
     return [];
@@ -257,18 +269,22 @@ function itemExtraTooltip(md, it) {
   if (extra.length) md.appendMarkdown(`\n\n${extra.join(' · ')}`);
 }
 
-// The Folders group at the end of the main tree: one row per folder, each with its needs.
-function foldersGroupNode(view) {
-  const counts = view.folders || [];
-  const shown = counts.filter((f) => f.count).map((f) => `${f.name} ${f.count}${f.back ? ` (${f.back} back)` : ''}`);
-  const ti = new vscode.TreeItem('Folders', COLLAPSE.Collapsed);
-  ti.id = 'folders-group';
-  ti.description = shown.join(' · ') || 'empty';
-  ti.tooltip = 'Delayed, Done, Archived and your own folders. Right-click a need to put it in one.';
-  ti.iconPath = themeIcon('layers', 'waitingOnYou.foldersForeground');
-  decorate(ti, 'folders', 'group', 'waitingOnYou.foldersForeground', '');
-  ti.contextValue = 'folders-group';
-  return { kind: 'folders', treeItem: ti };
+// The Folders (categories) section: one row per folder, each with its needs.
+class FoldersProvider {
+  constructor(state) {
+    this.state = state;
+    this.emitter = new vscode.EventEmitter();
+    this.onDidChangeTreeData = this.emitter.event;
+  }
+  fire() { this.emitter.fire(undefined); }
+  getTreeItem(node) { return node.treeItem; }
+  getChildren(node) {
+    const view = this.state.view;
+    if (!view) return [];
+    if (!node) return folderNodes(view);
+    if (node.kind === 'folder') return folderChildren(node.folder);
+    return [];
+  }
 }
 
 function folderNodes(view) {
@@ -560,11 +576,13 @@ function activate(context) {
   const previews = new PreviewProvider();
   const output = vscode.window.createOutputChannel('Waiting On You');
   const needsView = vscode.window.createTreeView('waitingOnYou.needs', { treeDataProvider: needs, showCollapseAll: true });
+  const folders = new FoldersProvider(state);
+  const foldersView = vscode.window.createTreeView('waitingOnYou.folders', { treeDataProvider: folders, showCollapseAll: true });
   const docsView = vscode.window.createTreeView('waitingOnYou.docs', { treeDataProvider: docs, showCollapseAll: true });
   const status = vscode.window.createStatusBarItem('waitingOnYou.status', vscode.StatusBarAlignment.Left, 100);
   status.name = 'Waiting On You';
   status.command = 'waitingOnYou.focus';
-  context.subscriptions.push(needsView, docsView, status, output,
+  context.subscriptions.push(needsView, foldersView, docsView, status, output,
     vscode.workspace.registerTextDocumentContentProvider(SCHEME, previews),
     vscode.window.registerFileDecorationProvider(new NodeDecorations()));
 
@@ -598,6 +616,7 @@ function activate(context) {
     const view = m.buildView(storeHome(), { idleHours: Number(setting('idleHours', 12)) });
     state.view = view;
     needs.fire();
+    folders.fire();
     previews.fire();
     const n = view.count;
     needsView.badge = n ? { value: n, tooltip: `${n} waiting on you` } : undefined;
@@ -795,6 +814,89 @@ function activate(context) {
     refresh();
   });
   reg('waitingOnYou.newFolder', () => newFolder());
+  reg('waitingOnYou.showFolders', () => vscode.commands.executeCommand('waitingOnYou.folders.focus'));
+
+  // The "Add project docs" reminder
+  const docsPrompt = (p, root) => `Please set up the Waiting On You project docs for "${p.name}" (folder ${root}). `
+    + 'Find where this project keeps its plans, reports, findings or other notes, then run once: '
+    + `waiting-on-you project add "${p.name}" "${root}" --doc "Plans=docs/plans/*.md" --doc "Notes=notes/**/*.md" `
+    + '(one --doc LABEL=GLOB per group, globs relative to the folder; if the command is not on PATH, '
+    + 'use: python ~/.waiting-on-you/bin/waiting_on_you.py ...).';
+  const askAgent = async (node) => {
+    const p = node.p;
+    const root = node.r.root || p.root;
+    const prompt = docsPrompt(p, m.cleanPath(root));
+    const sessions = p.sessions.filter((e) => e.session.id).map((e) => e.session);
+    if (sessions.length) {
+      const pick = sessions.length === 1 ? sessions[0] : (await vscode.window.showQuickPick(
+        sessions.map((s) => ({ label: sessionTitle(s), description: `${s.state || ''} ${m.age(s.updated)}`, s })),
+        { placeHolder: `Ask which chat of ${p.name}?` }) || {}).s;
+      if (pick) await openSession(pick, prompt);
+      return;
+    }
+    await vscode.env.clipboard.writeText(prompt);
+    const here = (vscode.workspace.workspaceFolders || []).some((f) => m.pathKey(f.uri.fsPath) === m.pathKey(root));
+    if (here) {
+      try {
+        await vscode.commands.executeCommand('claude-vscode.editor.open', undefined, prompt);
+        return;
+      } catch { /* fall through to the notice */ }
+      vscode.window.showInformationMessage('Waiting On You: the request is copied. Start a Claude Code chat and paste it.');
+      return;
+    }
+    const pick = await vscode.window.showInformationMessage(
+      `${p.name} has no agent chat. The request for the agent is copied; open ${m.cleanPath(root)} and paste it into a new chat.`, 'Open its folder');
+    if (pick === 'Open its folder') await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(root), { forceNewWindow: true });
+  };
+  const setUpDocs = async (node) => {
+    const groups = {};
+    for (;;) {
+      const label = await vscode.window.showInputBox({ prompt: `Project docs for ${node.p.name}: a group name`, placeHolder: 'Plans', value: Object.keys(groups).length ? '' : 'Docs' });
+      if (label === undefined) return;
+      if (!label.trim()) break;
+      const glob = await vscode.window.showInputBox({ prompt: `"${label}": a file pattern inside ${m.cleanPath(node.r.root || node.p.root)}`, placeHolder: 'docs/plans/*.md', value: '**/*.md' });
+      if (glob === undefined) return;
+      if (glob.trim()) groups[label.trim()] = glob.trim();
+      const more = await vscode.window.showQuickPick(['Done', 'Add another group'], { placeHolder: `${Object.keys(groups).length} group(s) so far` });
+      if (more !== 'Add another group') break;
+    }
+    if (!Object.keys(groups).length) return;
+    try {
+      m.setProjectDocs(storeHome(), node.p.name, node.r.root || node.p.root, groups);
+      vscode.window.showInformationMessage(`Waiting On You: ${node.p.name} now has ${Object.keys(groups).length} doc group(s). See Project Docs.`);
+    } catch (err) {
+      vscode.window.showErrorMessage(`Waiting On You: ${err.message}`);
+    }
+    refresh();
+    docs.fire();
+  };
+  const reminderOff = async (node) => {
+    try { m.setDocsReminder(storeHome(), node.p.name, node.r.root || node.p.root, false); } catch (err) { vscode.window.showErrorMessage(`Waiting On You: ${err.message}`); }
+    refresh();
+  };
+  reg('waitingOnYou.docsAskAgent', (node) => node && node.r && askAgent(node));
+  reg('waitingOnYou.docsSetUp', (node) => node && node.r && setUpDocs(node));
+  reg('waitingOnYou.docsReminderOff', (node) => node && node.r && reminderOff(node));
+  reg('waitingOnYou.docsReminder', async (node) => {
+    if (!node || !node.r) return;
+    const hasChat = node.p.sessions.some((e) => e.session.id);
+    const pick = await vscode.window.showQuickPick([
+      { label: hasChat ? '$(comment-discussion) Ask the agent' : '$(comment-discussion) Ask an agent (start a chat in its folder)', id: 'ask' },
+      { label: '$(edit) Set them up myself', id: 'self' },
+      { label: '$(bell-slash) Not for this project', id: 'off' },
+    ], { placeHolder: `${node.p.name}: add project docs (plans, reports, notes) so they show in Project Docs` });
+    if (!pick) return;
+    if (pick.id === 'ask') await askAgent(node);
+    else if (pick.id === 'self') await setUpDocs(node);
+    else await reminderOff(node);
+  });
+
+  // 0.2.2 moved folders back to their own section: tell the user once, since VS Code may keep it hidden
+  if (!context.globalState.get('foldersSectionShown')) {
+    context.globalState.update('foldersSectionShown', true);
+    vscode.window.showInformationMessage('Waiting On You: folders (Delayed, Done, Archived and your own) have their own section in the sidebar.', 'Show folders')
+      .then((pick) => { if (pick) vscode.commands.executeCommand('waitingOnYou.folders.focus'); });
+  }
   reg('waitingOnYou.editFolders', async () => {
     const file = path.join(storeHome(), 'config.json'); // made by the first folder or project
     try { await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(file)); } catch { vscode.window.showInformationMessage('Waiting On You: no config.json yet. Add a folder first.'); }

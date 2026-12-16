@@ -32,7 +32,7 @@ Status bar, every window:   (bell) 4 waiting
 - **Click a session** to read its last message. **Open** it in Claude Code (Codex: its `codex resume` command is copied). **Reply** opens the session with "Re ..." typed in.
 - **Done, Dismiss, Undo** on each need. Nothing is deleted.
 - **Folders:** Delayed (comes back on its date), Done, Archived, and your own folders with a colour and fields. Priorities, due dates, and "depends on" and "related to" links between needs.
-- **Project docs**: the newest plans, reports or notes of each project.
+- **Folders (categories)** and **Project Docs** have their own sections. Project Docs shows the newest plans, reports or notes of each project; a project with none set up gets a tip row to ask the agent or set them up yourself.
 
 ## Private by design
 

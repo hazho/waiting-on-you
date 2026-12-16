@@ -2,7 +2,7 @@
   "name": "waiting-on-you",
   "displayName": "Waiting On You",
   "description": "What your AI coding agents (Claude Code, Codex) wait on you for, in which session, of which project. One list, always on screen, with folders (Delayed, Done, Archived and your own).",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "publisher": "hazho",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -57,11 +57,15 @@
       "waitingOnYou": [
         {
           "id": "waitingOnYou.needs",
-          "name": "Waiting on you"
+          "name": "Waiting On You"
+        },
+        {
+          "id": "waitingOnYou.folders",
+          "name": "Folders (categories)"
         },
         {
           "id": "waitingOnYou.docs",
-          "name": "Project docs",
+          "name": "Project Docs",
           "visibility": "collapsed"
         }
       ]
@@ -234,6 +238,36 @@
         "title": "Edit folders (config.json)",
         "category": "Waiting On You",
         "icon": "$(edit)"
+      },
+      {
+        "command": "waitingOnYou.showFolders",
+        "title": "Show folders",
+        "category": "Waiting On You",
+        "icon": "$(layers)"
+      },
+      {
+        "command": "waitingOnYou.docsReminder",
+        "title": "Add project docs...",
+        "category": "Waiting On You",
+        "icon": "$(lightbulb)"
+      },
+      {
+        "command": "waitingOnYou.docsAskAgent",
+        "title": "Ask the agent to add project docs",
+        "category": "Waiting On You",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "waitingOnYou.docsSetUp",
+        "title": "Set up project docs myself...",
+        "category": "Waiting On You",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "waitingOnYou.docsReminderOff",
+        "title": "No docs reminder for this project",
+        "category": "Waiting On You",
+        "icon": "$(bell-slash)"
       }
     ],
     "menus": {
@@ -270,13 +304,18 @@
         },
         {
           "command": "waitingOnYou.newFolder",
-          "when": "view == waitingOnYou.needs",
-          "group": "4_folders@1"
+          "when": "view == waitingOnYou.folders",
+          "group": "navigation@1"
         },
         {
           "command": "waitingOnYou.editFolders",
+          "when": "view == waitingOnYou.folders",
+          "group": "navigation@2"
+        },
+        {
+          "command": "waitingOnYou.showFolders",
           "when": "view == waitingOnYou.needs",
-          "group": "4_folders@2"
+          "group": "4_folders@1"
         }
       ],
       "view/item/context": [
@@ -337,73 +376,83 @@
         },
         {
           "command": "waitingOnYou.delay",
-          "when": "view == waitingOnYou.needs && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
           "group": "4_folder@1"
         },
         {
           "command": "waitingOnYou.moveToFolder",
-          "when": "view == waitingOnYou.needs && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
           "group": "4_folder@2"
         },
         {
           "command": "waitingOnYou.archive",
-          "when": "view == waitingOnYou.needs && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
           "group": "4_folder@3"
         },
         {
           "command": "waitingOnYou.moveToFolder",
-          "when": "view == waitingOnYou.needs && viewItem == fitem-resolved",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem == fitem-resolved",
           "group": "4_folder@2"
         },
         {
           "command": "waitingOnYou.restore",
-          "when": "view == waitingOnYou.needs && viewItem =~ /^fitem/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^fitem/",
           "group": "4_folder@4"
         },
         {
           "command": "waitingOnYou.restore",
-          "when": "view == waitingOnYou.needs && viewItem =~ /^fitem/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^fitem/",
           "group": "inline@1"
         },
         {
           "command": "waitingOnYou.setPriority",
-          "when": "view == waitingOnYou.needs && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
           "group": "5_plan@1"
         },
         {
           "command": "waitingOnYou.setDue",
-          "when": "view == waitingOnYou.needs && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
           "group": "5_plan@2"
         },
         {
           "command": "waitingOnYou.addDependency",
-          "when": "view == waitingOnYou.needs && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
           "group": "6_link@1"
         },
         {
           "command": "waitingOnYou.addRelated",
-          "when": "view == waitingOnYou.needs && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
           "group": "6_link@2"
         },
         {
           "command": "waitingOnYou.removeLink",
-          "when": "view == waitingOnYou.needs && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
           "group": "6_link@3"
         },
         {
           "command": "waitingOnYou.done",
-          "when": "view == waitingOnYou.needs && viewItem == fitem",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem == fitem",
           "group": "2_resolve@1"
         },
         {
-          "command": "waitingOnYou.newFolder",
-          "when": "view == waitingOnYou.needs && viewItem == folders-group",
+          "command": "waitingOnYou.docsAskAgent",
+          "when": "view == waitingOnYou.needs && viewItem == docs-reminder",
           "group": "inline@1"
         },
         {
-          "command": "waitingOnYou.editFolders",
-          "when": "view == waitingOnYou.needs && viewItem == folders-group",
-          "group": "inline@2"
+          "command": "waitingOnYou.docsAskAgent",
+          "when": "view == waitingOnYou.needs && viewItem == docs-reminder",
+          "group": "1_docs@1"
+        },
+        {
+          "command": "waitingOnYou.docsSetUp",
+          "when": "view == waitingOnYou.needs && viewItem == docs-reminder",
+          "group": "1_docs@2"
+        },
+        {
+          "command": "waitingOnYou.docsReminderOff",
+          "when": "view == waitingOnYou.needs && viewItem == docs-reminder",
+          "group": "1_docs@3"
         }
       ],
       "commandPalette": [
@@ -482,6 +531,22 @@
         {
           "command": "waitingOnYou.setPriority",
           "when": "false"
+        },
+        {
+          "command": "waitingOnYou.docsReminder",
+          "when": "false"
+        },
+        {
+          "command": "waitingOnYou.docsAskAgent",
+          "when": "false"
+        },
+        {
+          "command": "waitingOnYou.docsSetUp",
+          "when": "false"
+        },
+        {
+          "command": "waitingOnYou.docsReminderOff",
+          "when": "false"
         }
       ]
     },
@@ -527,11 +592,6 @@
             "One list of all needs and permission prompts; project and session show in the description."
           ],
           "description": "How the 'Waiting on you' tree is grouped."
-        },
-        "waitingOnYou.showFolders": {
-          "type": "boolean",
-          "default": true,
-          "description": "Show the Folders group (Delayed, Done, Archived and your own folders) at the end of the 'Waiting on you' tree."
         },
         "waitingOnYou.style.project.icon": {
           "type": "string",

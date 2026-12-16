@@ -159,6 +159,26 @@ test('review fixes: config is never overwritten, folders, numbers, dates', () =>
   assert.throws(() => m.applyFields(m.BUILTIN_FOLDERS[0], { delayed_to: null }, {}), /needs/);
 });
 
+test('project docs reminder', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-'));
+  const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  fs.mkdirSync(path.join(home, 'sessions'), { recursive: true });
+  for (const [id, project] of [['a', 'Docs'], ['b', 'NoDocs'], ['c', 'Quiet']]) {
+    fs.writeFileSync(path.join(home, 'sessions', `${id}.json`), JSON.stringify({ id, project, root: `/w/${id}`, cwd: `/w/${id}`, label: 'main', state: 'waiting', since: now, updated: now }));
+  }
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ projects: [{ name: 'Docs', root: '/w/a', docs: { Plans: 'plans/*.md' } }, { name: 'Quiet', root: '/w/c', docs_reminder: false }] }));
+  let view = m.buildView(home);
+  const byName = Object.fromEntries(view.projects.map((p) => [p.name, p.reminders.map((r) => r.id)]));
+  assert.deepStrictEqual(byName, { Docs: [], NoDocs: ['docs:NoDocs'], Quiet: [] });
+  assert.strictEqual(view.count, 0, 'a reminder does not count');
+  m.setProjectDocs(home, 'NoDocs', '/w/b', { Notes: 'notes/*.md' });
+  view = m.buildView(home);
+  assert.deepStrictEqual(view.projects.find((p) => p.name === 'NoDocs').reminders, []);
+  fs.writeFileSync(path.join(home, 'config.json'), '{"projects": [],}');
+  assert.throws(() => m.setDocsReminder(home, 'X', '/x', false), /not valid JSON/);
+  assert.strictEqual(fs.readFileSync(path.join(home, 'config.json'), 'utf8'), '{"projects": [],}');
+});
+
 test('same view as the Python side', { skip: !process.env.PARITY_DIR && 'PARITY_DIR not set' }, () => {
   const dir = process.env.PARITY_DIR;
   const expected = JSON.parse(fs.readFileSync(path.join(dir, 'expected.json'), 'utf8'));
