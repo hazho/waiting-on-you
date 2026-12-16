@@ -111,6 +111,8 @@ jobs:
       - name: Open VSX (trusted publishing)
         # needs: you own the namespace, the extension exists, and a trusted publisher for this repo and release.yml
         if: vars.OPENVSX_TRUSTED == 'true'
+        env:
+          OVSX_PAT: ""  # ovsx prefers a token it is given; with one set, it never asks for the OIDC token
         run: npx --yes ovsx@1.4.0 publish dist/vsix/*.vsix --trusted-publishing
       - name: Open VSX (token)
         if: vars.OPENVSX_TRUSTED != 'true' && env.OVSX_PAT != ''
