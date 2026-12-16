@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import secrets
@@ -37,7 +38,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 NAME = "Waiting On You"
 KINDS = ("decision", "approval", "answer", "action", "review")
@@ -68,6 +69,9 @@ BUILTIN_FOLDERS = (
      "fields": [{"key": "reason", "label": "Reason", "type": "text"}]},
 )
 RESOLVED_FOLDER = {"done": "done", "archived": "archived", "dismissed": "archived"}
+RESOLVING = frozenset(f["id"] for f in BUILTIN_FOLDERS if f.get("resolves"))
+NUMBER_RE = re.compile(r"[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?")
+MAX_RELATIVE_DAYS = 36500
 MAX_MESSAGE = 4000
 MAX_PROMPT = 1000
 MAX_TITLE = 200
@@ -201,9 +205,14 @@ def read_dir(folder: Path) -> list:
 
 # ---------------------------------------------------------------- config and projects
 
-def load_config(home: Path) -> dict:
-    cfg = read_json(home / "config.json")
+def load_config(home: Path, strict: bool = False) -> dict:
+    """config.json, or an empty one when it is missing. strict=True (every writer) refuses a file that
+    exists but cannot be read, so a hand edit with a JSON error is never overwritten."""
+    path = home / "config.json"
+    cfg = read_json(path)
     if not isinstance(cfg, dict):
+        if strict and path.exists():
+            raise ValueError(f"{path} is not valid JSON; fix it first (nothing was changed)")
         cfg = {}
     cfg.setdefault("projects", [])
     return cfg
@@ -469,6 +478,11 @@ def add_item(home: Path, *, kind: str, title: str, detail: str = "", refs=(), ke
         project = (s or {}).get("project") or find_project(load_config(home), cwd)["name"]
     now = utc_now()
     existing = find_item(home, key, "open", project) if key else None
+    if folder and folder.strip().lower() != INBOX:
+        target = find_folder(load_folders(load_config(home)), folder)
+        if target is None:
+            raise LookupError(f"no folder {folder!r} (see: waiting-on-you folder list)")
+        apply_fields(target, ((existing or {}).get("fields") or {}).get(target["id"]), values)
     if existing:
         existing.update({"kind": kind, "title": title, "updated": now})
         if detail:
@@ -565,8 +579,13 @@ def parse_date(value, today: str | None = None) -> str:
         return (base + timedelta(days=1)).isoformat()
     m = re.fullmatch(r"\+?(\d+)\s*([dw])", v)
     if m:
-        return (base + timedelta(days=int(m.group(1)) * (7 if m.group(2) == "w" else 1))).isoformat()
+        days = int(m.group(1)) * (7 if m.group(2) == "w" else 1)
+        if days > MAX_RELATIVE_DAYS:
+            raise ValueError(f"too far ahead: {value!r} (at most {MAX_RELATIVE_DAYS} days)")
+        return (base + timedelta(days=days)).isoformat()
     try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+            raise ValueError
         return date.fromisoformat(v).isoformat()
     except ValueError:
         raise ValueError(f"not a date: {value!r} (use YYYY-MM-DD, today, tomorrow, 3d or 2w)") from None
@@ -582,16 +601,20 @@ def load_folders(cfg: dict) -> list:
             continue
         fid = str(f["id"])
         base = by_id.get(fid)
+        fields = clean_fields(f.get("fields"))
         if base and base.get("builtin"):
             for k in ("name", "color", "icon", "description", "depends_on", "related_to"):
                 if k in f:
                     base[k] = f[k]
             known = {x["key"] for x in base["fields"]}
-            base["fields"] += [x for x in f.get("fields") or [] if isinstance(x, dict) and x.get("key") not in known]
+            base["fields"] += [x for x in fields if x["key"] not in known]
             continue
         entry = {"name": fid, "color": "", "icon": "folder", "description": "", "counts": True, "fields": [],
                  "depends_on": [], "related_to": []}
         entry.update({k: v for k, v in f.items() if k != "resolves"})
+        entry["fields"] = fields
+        for k in ("depends_on", "related_to"):
+            entry[k] = [str(x) for x in entry.get(k) or [] if isinstance(x, (str, int))] if isinstance(entry.get(k), list) else []
         entry["builtin"] = False
         by_id[fid] = entry
         if fid not in order:
@@ -599,16 +622,27 @@ def load_folders(cfg: dict) -> list:
     return [by_id[i] for i in order]
 
 
+def clean_fields(value) -> list:
+    """The field entries of a folder that are usable: dicts with a key (anything else in config.json is skipped)."""
+    return [x for x in value if isinstance(x, dict) and isinstance(x.get("key"), str) and x["key"]] if isinstance(value, list) else []
+
+
 def find_folder(folders: list, ref: str | None) -> dict | None:
+    """A folder by its id, else by its name (both without case)."""
     r = (ref or "").strip().lower()
-    return next((f for f in folders if f["id"].lower() == r or str(f.get("name", "")).lower() == r), None)
+    return (next((f for f in folders if f["id"].lower() == r), None)
+            or next((f for f in folders if str(f.get("name", "")).lower() == r), None))
 
 
 def folder_of(item: dict) -> str:
-    """The folder a need is in; old resolved needs (before folders) map by their status."""
-    if item.get("folder"):
-        return item["folder"]
-    return RESOLVED_FOLDER.get(item.get("status") or "", "") if item.get("status") not in (None, "", "open") else ""
+    """The folder a need is in. An open need is never in a resolving folder (Done, Archived): if an older
+    version left one there, it is in the inbox. A resolved need is in its folder when that folder resolves,
+    else in the folder of its status (done -> Done, archived or dismissed -> Archived)."""
+    fid = item.get("folder") or ""
+    status = item.get("status") or "open"
+    if status == "open":
+        return "" if fid in RESOLVING else fid
+    return fid if fid in RESOLVING else RESOLVED_FOLDER.get(status, "archived")
 
 
 def parse_field(field: dict, raw, today: str | None = None):
@@ -618,10 +652,10 @@ def parse_field(field: dict, raw, today: str | None = None):
     if kind == "date":
         return parse_date(raw, today)
     if kind == "number":
-        try:
-            n = float(raw)
-        except ValueError:
-            raise ValueError(f"{field.get('label') or field['key']}: not a number: {raw!r}") from None
+        text = str(raw).strip()
+        n = float(text) if NUMBER_RE.fullmatch(text) else math.nan
+        if not math.isfinite(n):
+            raise ValueError(f"{field.get('label') or field['key']}: not a number: {raw!r}")
         return int(n) if n.is_integer() else n
     if kind == "choice":
         choices = field.get("choices") or []
@@ -741,7 +775,7 @@ def parse_field_spec(spec: str) -> dict:
     parts = (s[:-1] if required else s).split(":", 2)
     key = parts[0].strip()
     kind = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "text"
-    label = parts[2].strip() if len(parts) > 2 and parts[2].strip() else key.replace("_", " ").capitalize()
+    label = parts[2].strip() if len(parts) > 2 and parts[2].strip() else (key[:1].upper() + key[1:]).replace("_", " ")
     choices = None
     if kind.startswith("choice="):
         choices = [c for c in kind[len("choice="):].split("|") if c]
@@ -760,7 +794,7 @@ def save_folder(home: Path, folder_id: str, *, create: bool, name: str | None = 
                 icon: str | None = None, description: str | None = None, counts: bool | None = None,
                 until: str | None = None, fields=(), depends_on=(), related_to=()) -> dict:
     """Add a folder (create=True) or change one in config.json. Built-in folders keep their own rules."""
-    cfg = load_config(home)
+    cfg = load_config(home, strict=True)
     entries = cfg.setdefault("folders", [])
     builtin = folder_id in {f["id"] for f in BUILTIN_FOLDERS}
     entry = next((f for f in entries if isinstance(f, dict) and f.get("id") == folder_id), None)
@@ -794,7 +828,7 @@ def save_folder(home: Path, folder_id: str, *, create: bool, name: str | None = 
 def item_state(item: dict, folders_by_id: dict, today: str):
     """(waits_now, back): whether an open need waits on you today, and whether it came back from a
     folder with an 'until' date (for example Delayed) because that date has come."""
-    fid = item.get("folder") or ""
+    fid = folder_of(item)
     folder = folders_by_id.get(fid) if fid else None
     if folder is None:
         return True, False
@@ -802,7 +836,7 @@ def item_state(item: dict, folders_by_id: dict, today: str):
     if until:
         when = ((item.get("fields") or {}).get(fid) or {}).get(until) or ""
         return (True, True) if not when or when <= today else (False, False)
-    return bool(folder.get("counts", True)), False
+    return folder.get("counts", True) is not False, False
 
 
 def folder_counts(home: Path, folders: list, open_items: list, today: str) -> list:
@@ -810,7 +844,7 @@ def folder_counts(home: Path, folders: list, open_items: list, today: str) -> li
     counts = {f["id"]: [0, 0] for f in folders}
     by_id = {f["id"]: f for f in folders}
     for it in open_items:
-        fid = it.get("folder") or ""
+        fid = folder_of(it)
         if fid in counts:
             counts[fid][0] += 1
             if item_state(it, by_id, today)[1]:
@@ -834,7 +868,7 @@ def folder_items(home: Path, folder_ref: str, today: str | None = None) -> tuple
         items = [it for it in load_items(home, "resolved") if folder_of(it) == folder["id"]]
         items.sort(key=lambda it: parse_iso(it.get("resolved") or it.get("updated")), reverse=True)
         return folder, items
-    items = [it for it in load_items(home, "open") if (it.get("folder") or "") == folder["id"]]
+    items = [it for it in load_items(home, "open") if folder_of(it) == folder["id"]]
     until = folder.get("until")
     if until:
         items.sort(key=lambda it: (((it.get("fields") or {}).get(folder["id"]) or {}).get(until) or "", it.get("created", "")))
@@ -846,7 +880,7 @@ def folder_items(home: Path, folder_ref: str, today: str | None = None) -> tuple
 def item_flags(item: dict, folders_by_id: dict, open_refs: dict, today: str) -> dict:
     """View-only facts about a need: its folder, blocking needs, an overdue due date, a return from Delayed."""
     deps = [open_refs[d]["id"] for d in item.get("depends_on") or [] if d in open_refs and open_refs[d]["id"] != item["id"]]
-    folder = folders_by_id.get(item.get("folder") or "")
+    folder = folders_by_id.get(folder_of(item))
     return {"folder": folder["id"] if folder else "", "blocked_by": deps,
             "overdue": bool(item.get("due")) and item["due"] < today,
             "back": item_state(item, folders_by_id, today)[1]}
@@ -1394,7 +1428,7 @@ def cmd_label(args, home: Path) -> int:
 
 
 def cmd_project(args, home: Path) -> int:
-    cfg = load_config(home)
+    cfg = load_config(home, strict=args.action != "list")
     if args.action == "list":
         for p in cfg["projects"]:
             print(f"{p['name']}: {p['root']}  docs={len(p.get('docs', {}))} links={len(p.get('links', []))}")

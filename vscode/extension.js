@@ -43,9 +43,12 @@ const COLLAPSE = vscode.TreeItemCollapsibleState;
 
 function style(layer, key, fallback) { return setting(`style.${layer}.${key}`, fallback); }
 
+const ICON_THEME_IDS = { folder: 'symbol-folder', file: 'symbol-file' };
+
 function themeIcon(name, color) {
   const c = m.colorId(color);
-  return new vscode.ThemeIcon(name || 'circle-outline', c ? new vscode.ThemeColor(c) : undefined);
+  const id = ICON_THEME_IDS[name] || name || 'circle-outline';
+  return new vscode.ThemeIcon(id, c ? new vscode.ThemeColor(c) : undefined);
 }
 
 // The label colour and the badge come from a FileDecoration on a node URI. The URI carries both
@@ -180,14 +183,20 @@ class NeedsProvider {
     if (!view || !view.known) return []; // nothing recorded yet: the welcome text shows
     const layout = setting('layout', 'projects/sessions/needs');
     if (!node) {
+      let top;
       if (!view.projects.length) {
         const ti = new vscode.TreeItem('Nothing waits on you');
         ti.iconPath = new vscode.ThemeIcon('check');
-        return [{ kind: 'empty', treeItem: ti }];
+        top = [{ kind: 'empty', treeItem: ti }];
+      } else if (layout === 'needs') {
+        top = view.projects.flatMap((p) => flatChildren(p, 'flat'));
+      } else {
+        top = view.projects.map(projectNode);
       }
-      if (layout === 'needs') return view.projects.flatMap((p) => flatChildren(p, 'flat'));
-      return view.projects.map(projectNode);
+      return setting('showFolders', true) ? top.concat([foldersGroupNode(view)]) : top;
     }
+    if (node.kind === 'folders') return folderNodes(view);
+    if (node.kind === 'folder') return folderChildren(node.folder);
     if (node.kind === 'project') {
       if (layout === 'projects/needs') return flatChildren(node.p, 'project');
       return node.p.sessions.map((e) => sessionNode(node.p, e));
@@ -248,50 +257,51 @@ function itemExtraTooltip(md, it) {
   if (extra.length) md.appendMarkdown(`\n\n${extra.join(' · ')}`);
 }
 
-class FoldersProvider {
-  constructor(state) {
-    this.state = state;
-    this.emitter = new vscode.EventEmitter();
-    this.onDidChangeTreeData = this.emitter.event;
-  }
-  fire() { this.emitter.fire(undefined); }
-  getTreeItem(node) { return node.treeItem; }
-  getChildren(node) {
-    const view = this.state.view;
-    if (!view) return [];
-    if (!node) {
-      const counts = new Map((view.folders || []).map((f) => [f.id, f]));
-      return (view.folderDefs || []).map((f) => {
-        const c = counts.get(f.id) || { count: 0, back: 0 };
-        const ti = new vscode.TreeItem(f.name, c.count ? COLLAPSE.Collapsed : COLLAPSE.None);
-        ti.id = `folder:${f.id}`;
-        ti.description = [c.count ? `${c.count}` : '', c.back ? `${c.back} back` : '', f.resolves ? 'resolved' : (f.until ? `until ${f.until}` : (f.counts === false ? 'not counted' : ''))]
-          .filter(Boolean).join(' · ');
-        ti.iconPath = themeIcon(f.icon || 'folder', f.color);
-        decorate(ti, 'folder', f.id, f.color, '');
-        const links = ['depends_on', 'related_to'].filter((k) => (f[k] || []).length).map((k) => `${k.replace('_', ' ')} ${f[k].join(', ')}`);
-        ti.tooltip = [f.description, (f.fields || []).map((x) => `${x.label || x.key} (${x.type}${x.required ? ', required' : ''})`).join(', '), ...links].filter(Boolean).join('\n');
-        ti.contextValue = f.builtin ? 'folder-builtin' : 'folder';
-        return { kind: 'folder', folder: f, treeItem: ti };
-      });
-    }
-    if (node.kind === 'folder') {
-      let result;
-      try { result = m.folderItems(storeHome(), node.folder.id); } catch { return []; }
-      return result.items.slice(0, 200).map((it) => {
-        const ti = new vscode.TreeItem(it.title || '(no title)', COLLAPSE.None);
-        ti.id = `fitem:${node.folder.id}:${it.id}`;
-        ti.description = [valuesText(node.folder, folderValues(it, node.folder.id)), it.project].filter(Boolean).join(' · ');
-        ti.iconPath = themeIcon(KIND_ICON[it.kind] || 'circle-outline', node.folder.color);
-        ti.tooltip = itemTooltip(it);
-        ti.contextValue = it.status && it.status !== 'open' ? 'fitem-resolved' : 'fitem';
-        const n = { kind: 'item', p: { name: it.project, conf: findConf(it.project) }, e: { session: { id: it.session || '', label: '' } }, it, treeItem: ti };
-        ti.command = { command: 'waitingOnYou.showItem', title: 'Show need', arguments: [n] };
-        return n;
-      });
-    }
-    return [];
-  }
+// The Folders group at the end of the main tree: one row per folder, each with its needs.
+function foldersGroupNode(view) {
+  const counts = view.folders || [];
+  const shown = counts.filter((f) => f.count).map((f) => `${f.name} ${f.count}${f.back ? ` (${f.back} back)` : ''}`);
+  const ti = new vscode.TreeItem('Folders', COLLAPSE.Collapsed);
+  ti.id = 'folders-group';
+  ti.description = shown.join(' · ') || 'empty';
+  ti.tooltip = 'Delayed, Done, Archived and your own folders. Right-click a need to put it in one.';
+  ti.iconPath = themeIcon('layers', 'waitingOnYou.foldersForeground');
+  decorate(ti, 'folders', 'group', 'waitingOnYou.foldersForeground', '');
+  ti.contextValue = 'folders-group';
+  return { kind: 'folders', treeItem: ti };
+}
+
+function folderNodes(view) {
+  const counts = new Map((view.folders || []).map((f) => [f.id, f]));
+  return (view.folderDefs || []).map((f) => {
+    const c = counts.get(f.id) || { count: 0, back: 0 };
+    const ti = new vscode.TreeItem(f.name, c.count ? COLLAPSE.Collapsed : COLLAPSE.None);
+    ti.id = `folder:${f.id}`;
+    ti.description = [c.count ? `${c.count}` : '', c.back ? `${c.back} back` : '',
+      f.resolves ? 'resolved' : (f.until ? `until ${f.until}` : (f.counts === false ? 'not counted' : ''))].filter(Boolean).join(' · ');
+    ti.iconPath = themeIcon(f.icon || 'folder', f.color);
+    decorate(ti, 'folder', f.id, f.color, '');
+    const links = ['depends_on', 'related_to'].filter((k) => (f[k] || []).length).map((k) => `${k.replace('_', ' ')} ${f[k].join(', ')}`);
+    ti.tooltip = [f.description, (f.fields || []).map((x) => `${x.label || x.key} (${x.type}${x.required ? ', required' : ''})`).join(', '), ...links].filter(Boolean).join('\n');
+    ti.contextValue = f.builtin ? 'folder-builtin' : 'folder';
+    return { kind: 'folder', folder: f, treeItem: ti };
+  });
+}
+
+function folderChildren(folder) {
+  let result;
+  try { result = m.folderItems(storeHome(), folder.id); } catch { return []; }
+  return result.items.slice(0, 200).map((it) => {
+    const ti = new vscode.TreeItem(it.title || '(no title)', COLLAPSE.None);
+    ti.id = `fitem:${folder.id}:${it.id}`;
+    ti.description = [valuesText(folder, folderValues(it, folder.id)), it.project].filter(Boolean).join(' · ');
+    ti.iconPath = themeIcon(KIND_ICON[it.kind] || 'circle-outline', folder.color);
+    ti.tooltip = itemTooltip(it);
+    ti.contextValue = it.status && it.status !== 'open' ? 'fitem-resolved' : 'fitem';
+    const n = { kind: 'item', p: { name: it.project, conf: findConf(it.project) }, e: { session: { id: it.session || '', label: '' } }, it, treeItem: ti };
+    ti.command = { command: 'waitingOnYou.showItem', title: 'Show need', arguments: [n] };
+    return n;
+  });
 }
 
 // Asks for each field of a folder (date, number, choice or text) and returns the values, or undefined when cancelled.
@@ -547,16 +557,14 @@ function activate(context) {
   const state = TREE_STATE;
   const needs = new NeedsProvider(state);
   const docs = new DocsProvider();
-  const folders = new FoldersProvider(state);
   const previews = new PreviewProvider();
   const output = vscode.window.createOutputChannel('Waiting On You');
   const needsView = vscode.window.createTreeView('waitingOnYou.needs', { treeDataProvider: needs, showCollapseAll: true });
   const docsView = vscode.window.createTreeView('waitingOnYou.docs', { treeDataProvider: docs, showCollapseAll: true });
-  const foldersView = vscode.window.createTreeView('waitingOnYou.folders', { treeDataProvider: folders, showCollapseAll: true });
   const status = vscode.window.createStatusBarItem('waitingOnYou.status', vscode.StatusBarAlignment.Left, 100);
   status.name = 'Waiting On You';
   status.command = 'waitingOnYou.focus';
-  context.subscriptions.push(needsView, docsView, foldersView, status, output,
+  context.subscriptions.push(needsView, docsView, status, output,
     vscode.workspace.registerTextDocumentContentProvider(SCHEME, previews),
     vscode.window.registerFileDecorationProvider(new NodeDecorations()));
 
@@ -590,7 +598,6 @@ function activate(context) {
     const view = m.buildView(storeHome(), { idleHours: Number(setting('idleHours', 12)) });
     state.view = view;
     needs.fire();
-    folders.fire();
     previews.fire();
     const n = view.count;
     needsView.badge = n ? { value: n, tooltip: `${n} waiting on you` } : undefined;
@@ -654,12 +661,13 @@ function activate(context) {
       note = await vscode.window.showInputBox({ prompt: `${outcome}: ${node.it.title}`, placeHolder: 'Note, e.g. "yes, go on"' });
       if (note === undefined) return;
     }
+    const previous = m.folderOf(node.it) || m.INBOX;
     const done = m.resolveItem(storeHome(), node.it.id, outcome, note);
     refresh();
     if (!done) { vscode.window.showWarningMessage('Waiting On You: this need is already resolved.'); return; }
     const pick = await vscode.window.showInformationMessage(`Waiting On You: ${outcome}: ${done.title}`, 'Undo');
     if (pick === 'Undo') {
-      m.reopenItem(storeHome(), done.id);
+      try { m.moveToFolder(storeHome(), done.id, previous, {}); } catch (err) { vscode.window.showErrorMessage(`Waiting On You: ${err.message}`); }
       refresh();
     }
   };

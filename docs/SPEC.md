@@ -22,6 +22,8 @@ File names are the id with every character outside `A-Za-z0-9_.-` replaced by `_
 
 ## Writing rules
 
+0. **config.json is never overwritten when it cannot be read.** A writer that finds the file present but not valid JSON stops with an error; only a missing file starts empty.
+
 1. **Atomic writes.** Write a temporary file in the same folder (name starts with `.tmp-`), then rename it over the target. Readers skip names that start with `.`.
 2. **One writer per session file.** Only the hooks of that session write `sessions/<id>.json`. Viewers only read it (`label` may set its `title`).
 3. **Items move, they are never deleted.** Resolving moves the file from `items/open/` to `items/resolved/`; reopening moves it back. Write the new content first, then rename.
@@ -61,7 +63,7 @@ File names are the id with every character outside `A-Za-z0-9_.-` replaced by `_
 
 - Three folders are built in and always exist: `delayed` (fields `delayed_to`, a required date, and `reason`; `until: "delayed_to"`), `done` (field `note`; `resolves: "done"`) and `archived` (field `reason`; `resolves: "archived"`). An entry with a built-in id may change its `name`, `color`, `icon`, `description`, `depends_on` and `related_to`, and add fields; its rules stay.
 - `color`: `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `gray`, or a VS Code theme colour id.
-- `fields[].type`: `text`, `date` (`YYYY-MM-DD`), `number` or `choice` (with `choices`). `required: true` means a need cannot enter the folder without it.
+- `fields[].type`: `text`, `date` (`YYYY-MM-DD`), `number` (decimal notation, finite: no `inf`, `nan`, hex or `_`) or `choice` (with `choices`). Entries that are not objects with a `key` are skipped; a `fields` value that is not a list counts as empty. `required: true` means a need cannot enter the folder without it.
 - `counts` (default `true` for your folders, `false` for the built-in ones): whether its needs count as waiting on you.
 - `until` (a date field): the folder's needs leave the view until that date, then come back and count again, with nothing written.
 - `resolves` (built-in only): a need moved there is resolved with that status.
@@ -112,7 +114,7 @@ File names are the id with every character outside `A-Za-z0-9_.-` replaced by `_
 | `status` | `open`, `done`, `dismissed` |
 | `note`, `resolved`, `resolved_by` | set when resolved |
 | `history` | list of `{ "at": time, "what": text }` |
-| `folder` | 1.1: the folder id; empty or missing means the inbox. A resolved need without it is in `done` (status `done`) or `archived` (status `archived` or `dismissed`) |
+| `folder` | 1.1: the folder id; empty or missing means the inbox. An open need whose `folder` is a resolving folder (`done`, `archived`; an older version can leave this) is in the inbox. A resolved need is in its `folder` when that folder resolves, else in `done` (status `done`) or `archived` (any other status) |
 | `fields` | 1.1: the values for each folder the need has been in: `{ "<folder id>": { "<field key>": value } }` |
 | `depends_on`, `related_to` | 1.1: lists of other needs' ids or keys |
 | `due` | 1.1: `YYYY-MM-DD`, or empty |

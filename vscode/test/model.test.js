@@ -135,6 +135,30 @@ test('move to folders, delay, resolve and back', () => {
   assert.throws(() => m.addFolder(home, { name: 'Done' }));
 });
 
+test('review fixes: config is never overwritten, folders, numbers, dates', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-'));
+  const cfg = path.join(home, 'config.json');
+  fs.writeFileSync(cfg, '{"projects": [{"name": "P", "root": "/p"}],}');
+  assert.throws(() => m.addFolder(home, { name: 'X' }), /not valid JSON/);
+  assert.strictEqual(fs.readFileSync(cfg, 'utf8'), '{"projects": [{"name": "P", "root": "/p"}],}');
+  assert.strictEqual(m.readJson(cfg), null);
+  // an open need left in Done by an older version is in the inbox; a resolved need keeps a resolving folder only
+  assert.strictEqual(m.folderOf({ status: 'open', folder: 'done' }), '');
+  assert.strictEqual(m.folderOf({ status: 'open', folder: 'vendor' }), 'vendor');
+  assert.strictEqual(m.folderOf({ status: 'done', folder: 'vendor' }), 'done');
+  assert.strictEqual(m.folderOf({ status: 'dismissed' }), 'archived');
+  const folders = m.loadFolders({ folders: [{ id: 'later', name: 'someday' }, { id: 'someday', name: 'Someday', fields: { key: 'x' } }] });
+  assert.strictEqual(m.findFolder(folders, 'someday').id, 'someday');
+  assert.deepStrictEqual(folders.find((f) => f.id === 'someday').fields, []);
+  const num = { key: 'n', type: 'number' };
+  for (const bad of ['inf', 'nan', '1e400', '0x10', '1_000', 'Infinity']) assert.throws(() => m.parseField(num, bad), new RegExp('not a number'));
+  assert.strictEqual(m.parseField(num, '12.5'), 12.5);
+  assert.strictEqual(m.parseField(num, '1e3'), 1000);
+  assert.throws(() => m.parseDate('20261216'));
+  assert.throws(() => m.parseDate('99999999w'), /too far/);
+  assert.throws(() => m.applyFields(m.BUILTIN_FOLDERS[0], { delayed_to: null }, {}), /needs/);
+});
+
 test('same view as the Python side', { skip: !process.env.PARITY_DIR && 'PARITY_DIR not set' }, () => {
   const dir = process.env.PARITY_DIR;
   const expected = JSON.parse(fs.readFileSync(path.join(dir, 'expected.json'), 'utf8'));
