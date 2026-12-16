@@ -7,7 +7,7 @@ What your AI coding agents wait on you for, in which session, of which project. 
 | Path | What |
 |---|---|
 | `src/waiting_on_you.py` | The core: store, CLI, Claude Code and Codex hooks, `setup`. One file, standard library only, Python 3.9+ |
-| `vscode/model.js` | The store rules for the extension, with no `vscode` import (tested with Node) |
+| `vscode/model.js` | The store rules for the extension (view, folders, moves), with no `vscode` import (tested with Node) |
 | `vscode/extension.js` | The VS Code UI: views, commands, settings, decorations |
 | `vscode/package.json` | The extension manifest: commands, menus, settings, colours |
 | `docs/SPEC.md` | The store format: the contract both sides follow |
@@ -38,7 +38,9 @@ python -c "import json; json.load(open('vscode/package.json'))"
 
 ## Tests
 
-CI runs on every pull request: the Python tests on Linux, macOS and Windows (Python 3.9 to 3.13), the JavaScript tests with the parity check, the `.vsix` build with `vsce`, and the Python package build with an install check. Merge only when every job is green.
+CI runs on every pull request: the Python tests on Linux, macOS and Windows (Python 3.9 to 3.13), the JavaScript tests with the parity check, the extension smoke test (`vscode/test/extension.test.js`: the real `extension.js` against a stub of the VS Code API, drawing every view), the `.vsix` build with `vsce`, and the Python package build with an install check. Merge only when every job is green.
+
+UI code in `extension.js` has no other tests: when you add a view, a command or a row type, extend the smoke test so it runs that code.
 
 ## Documentation with each change
 
