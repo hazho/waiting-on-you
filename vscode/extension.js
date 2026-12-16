@@ -73,6 +73,23 @@ function labelOf(text, emphasis) {
 
 // ------------------------------------------------------------------ tree: waiting on you
 
+function sessionTooltip(s, state) {
+  const md = new vscode.MarkdownString(undefined, true);
+  md.appendMarkdown(`**${sessionTitle(s)}**\n\n`);
+  md.appendMarkdown(`$(${STATE_ICON[state] || 'circle-outline'}) ${STATE_TEXT[state] || state} since ${m.age(s.since)} · ${TOOL_TEXT[toolOf(s)] || toolOf(s)} · ${s.project || '?'} · \`${m.cleanPath(s.cwd || '')}\`\n\n`);
+  if (state === 'permission' && s.permission) md.appendMarkdown(`**Permission:** ${s.permission}\n\n`);
+  if (s.last_message) md.appendMarkdown(`---\n\n${s.last_message.slice(0, 1500)}${s.last_message.length > 1500 ? ' ...' : ''}`);
+  return md;
+}
+
+function itemTooltip(it) {
+  const md = new vscode.MarkdownString(undefined, true);
+  md.appendMarkdown(`**${it.title}**\n\n*${it.kind}*: ${KIND_HELP[it.kind] || ''} · added ${m.age(it.created)} ago by ${it.by || 'agent'}`);
+  if (it.refs && it.refs.length) md.appendMarkdown(` · ${it.refs.join(', ')}`);
+  if (it.detail) md.appendMarkdown(`\n\n---\n\n${it.detail.slice(0, 1500)}`);
+  return md;
+}
+
 function projectNode(p) {
   const values = { name: p.name, count: p.count, root: m.cleanPath(p.root) };
   const color = style('project', 'color', 'waitingOnYou.projectForeground');
