@@ -14,6 +14,7 @@ Store layout (docs/SPEC.md has the full format)::
     sessions/<id>.json        one per agent session; only its own hooks write it
     items/open/<id>.json      one per open need
     items/resolved/<id>.json  resolved needs are moved here; nothing is deleted
+    session-folders/<id>.json the folder a whole session is in (written by `move-session`, never by hooks)
     bin/waiting_on_you.py     the copy of this file that the hooks run
     INBOX.md                  `md` writes it (a view, not the store)
     hook-errors.log           one line per hook error (a hook never fails a session)
@@ -743,9 +744,11 @@ def link_item(home: Path, ref: str, depends_on=(), related_to=(), remove: bool =
 
 
 def edit_item(home: Path, ref: str, due: str | None = None, priority: str | None = None, title: str | None = None,
-              by: str | None = None, project: str | None = None) -> dict:
-    """Change a need's due date ('none' clears it), priority or title."""
+              by: str | None = None, project: str | None = None, note: str | None = None) -> dict:
+    """Change a need's due date ('none' clears it), priority, title or note."""
     item, where = find_any_item(home, ref, project)
+    if note is not None:
+        item["note"] = str(note)
     if priority is not None:
         if priority not in PRIORITIES:
             raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
@@ -762,6 +765,75 @@ def edit_item(home: Path, ref: str, due: str | None = None, priority: str | None
     item.setdefault("history", []).append({"at": now, "what": f"edited by {by or 'agent'}"})
     write_json(item_path(home, where, item["id"]), item)
     return item
+
+
+# ---------------------------------------------------------------- session folders
+
+def session_folder_path(home: Path, sid: str) -> Path:
+    return home / "session-folders" / f"{safe_name(sid)}.json"
+
+
+def load_session_folders(home: Path) -> dict:
+    """session id -> its folder record ({session, folder, fields, note, history})."""
+    return {m["session"]: m for m in read_dir(home / "session-folders") if isinstance(m.get("session"), str) and m["session"]}
+
+
+def session_folder_state(record: dict | None, folders_by_id: dict, today: str):
+    """(shows, back) for an idle session: a session in Done or Archived, in a folder that does not count, or in
+    Delayed before its date stays out of the list; it is back when the date has come."""
+    fid = (record or {}).get("folder") or ""
+    folder = folders_by_id.get(fid) if fid else None
+    if folder is None:
+        return True, False
+    if folder.get("resolves"):
+        return False, False
+    until = folder.get("until")
+    if until:
+        when = ((record.get("fields") or {}).get(fid) or {}).get(until) or ""
+        return (True, True) if not when or when <= today else (False, False)
+    return folder.get("counts", True) is not False, False
+
+
+def move_session(home: Path, session_ref: str, folder_ref: str | None, values: dict | None = None,
+                 note: str | None = None, priority: str | None = None, due: str | None = None,
+                 by: str | None = None, today: str | None = None) -> tuple[dict, list]:
+    """Put a whole session in a folder: every open need of it moves there (with the same values, priority,
+    due date and note), and the session itself is recorded in session-folders/. 'inbox' takes it out."""
+    sid = find_session(home, session_ref)["id"]
+    folders = load_folders(load_config(home))
+    to_inbox = (folder_ref or INBOX).strip().lower() == INBOX
+    folder = None if to_inbox else find_folder(folders, folder_ref)
+    if not to_inbox and folder is None:
+        raise LookupError(f"no folder {folder_ref!r} (see: waiting-on-you folder list)")
+    if priority and priority not in PRIORITIES:
+        raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
+    path = session_folder_path(home, sid)
+    record = read_json(path) if path.exists() else None
+    record = record if isinstance(record, dict) else {"session": sid, "folder": "", "fields": {}, "note": "", "history": []}
+    if folder:  # checks the values once, before anything is written
+        record.setdefault("fields", {})[folder["id"]] = apply_fields(folder, (record.get("fields") or {}).get(folder["id"]), values, today)
+    moved = []
+    for it in load_items(home, "open"):
+        if it.get("session") == sid:
+            move_item(home, it["id"], folder["id"] if folder else INBOX, values, by=by, today=today)
+            if note is not None or priority or due is not None:
+                edit_item(home, it["id"], due=due, priority=priority or None, note=note, by=by)
+            moved.append(it["id"])
+    now = utc_now()
+    record.update({"session": sid, "folder": folder["id"] if folder else "", "updated": now})
+    if note is not None:
+        record["note"] = str(note)
+    record.setdefault("history", []).append(
+        {"at": now, "what": f"moved to {folder['name'] if folder else 'Inbox'} by {by or 'agent'} ({len(moved)} needs)"})
+    write_json(path, record)
+    return record, moved
+
+
+def folder_sessions(home: Path, folder_id: str) -> list:
+    """The sessions recorded in a folder, newest first."""
+    records = [r for r in load_session_folders(home).values() if r.get("folder") == folder_id]
+    records.sort(key=lambda r: parse_iso(r.get("updated")), reverse=True)
+    return records
 
 
 def slug(text: str) -> str:
@@ -839,9 +911,9 @@ def item_state(item: dict, folders_by_id: dict, today: str):
     return folder.get("counts", True) is not False, False
 
 
-def folder_counts(home: Path, folders: list, open_items: list, today: str) -> list:
-    """Each folder with the number of needs in it (and, for an 'until' folder, how many came back)."""
-    counts = {f["id"]: [0, 0] for f in folders}
+def folder_counts(home: Path, folders: list, open_items: list, today: str, session_folders: dict | None = None) -> list:
+    """Each folder with the number of needs in it, how many came back (an 'until' folder), and its sessions."""
+    counts = {f["id"]: [0, 0, 0] for f in folders}
     by_id = {f["id"]: f for f in folders}
     for it in open_items:
         fid = folder_of(it)
@@ -853,8 +925,12 @@ def folder_counts(home: Path, folders: list, open_items: list, today: str) -> li
         fid = folder_of(it)
         if fid in counts:
             counts[fid][0] += 1
+    for record in (session_folders or {}).values():
+        fid = record.get("folder") or ""
+        if fid in counts:
+            counts[fid][2] += 1
     return [{"id": f["id"], "name": f.get("name", f["id"]), "color": f.get("color", ""), "icon": f.get("icon", "folder"),
-             "count": counts[f["id"]][0], "back": counts[f["id"]][1]} for f in folders]
+             "count": counts[f["id"]][0], "back": counts[f["id"]][1], "sessions": counts[f["id"]][2]} for f in folders]
 
 
 def folder_items(home: Path, folder_ref: str, today: str | None = None) -> tuple[dict, list]:
@@ -924,15 +1000,20 @@ def build_view(home: Path, show_all: bool = False, project_filter: str | None = 
             projects[name] = {"name": name, "root": (conf or {}).get("root") or root, "sessions": [], "count": 0}
         return projects[name]
 
+    session_folders = load_session_folders(home)
     for sid, s in sessions.items():
         state = effective_state(s)
         its = by_session.get(sid, [])
         recent = now - parse_iso(s.get("updated")) < idle_hours * 3600
-        visible = show_all or its or state == "permission" or (state == "waiting" and recent)
+        shows, back = session_folder_state(session_folders.get(sid), folders_by_id, today)
+        visible = show_all or its or state == "permission" or (state == "waiting" and recent and shows)
         if not visible:
             continue
         entry = project_entry(s.get("project") or "?", s.get("root") or "")
-        entry["sessions"].append({"session": s, "state": state, "items": sorted(its, key=item_order)})
+        record = session_folders.get(sid) or {}
+        entry["sessions"].append({"session": s, "state": state, "items": sorted(its, key=item_order),
+                                  "folder": record.get("folder") if record.get("folder") in folders_by_id else "",
+                                  "back": back})
         entry["count"] += len(its) + (1 if state == "permission" else 0)
     for it in by_session.get("", []):
         entry = project_entry(it.get("project") or "?")
@@ -954,7 +1035,7 @@ def build_view(home: Path, show_all: bool = False, project_filter: str | None = 
     if project_filter:
         plist = [p for p in plist if p["name"].lower() == project_filter.lower()]
     total = sum(p["count"] for p in plist)
-    return {"count": total, "projects": plist, "folders": folder_counts(home, folders, all_open, today),
+    return {"count": total, "projects": plist, "folders": folder_counts(home, folders, all_open, today, session_folders),
             "today": today, "generated": utc_now(), "now": now}
 
 
@@ -978,7 +1059,7 @@ def summarize(view: dict) -> dict:
             {"id": e["session"].get("id", ""), "state": e["state"], "items": [i.get("id") for i in e["items"]]}
             for e in p["sessions"]]}
         for p in view["projects"]],
-        "folders": {f["id"]: [f["count"], f["back"]] for f in view.get("folders", [])}}
+        "folders": {f["id"]: [f["count"], f["back"], f.get("sessions", 0)] for f in view.get("folders", [])}}
 
 
 def session_heading(entry: dict, now: float) -> str:
@@ -991,7 +1072,8 @@ def session_heading(entry: dict, now: float) -> str:
         return name
     text = {"permission": "PERMISSION", "waiting": "idle", "working": "working", "closed": "closed"}.get(state, state)
     extra = f" {s.get('permission', '')}" if state == "permission" else ""
-    return f"{name}  [{text} {age_text(s.get('since'), now)}]{extra}"
+    mark = f"  ({'back from ' if entry.get('back') else ''}{entry['folder']})" if entry.get("folder") else ""
+    return f"{name}  [{text} {age_text(s.get('since'), now)}]{extra}{mark}"
 
 
 def render_text(view: dict) -> str:
@@ -1269,7 +1351,17 @@ def cmd_move(args, home: Path) -> int:
         values["reason"] = args.reason
     for ref in args.ref:
         item = move_item(home, ref, args.folder, values, by=args.by, project=args.project)
+        if getattr(args, "note", None) is not None or getattr(args, "priority", None) or getattr(args, "due", None):
+            item = edit_item(home, item["id"], due=getattr(args, "due", None), priority=getattr(args, "priority", None),
+                             note=getattr(args, "note", None), by=args.by)
         print(f"{item['id']} -> {item.get('folder') or 'inbox'}: {item['title']}")
+    return 0
+
+
+def cmd_move_session(args, home: Path) -> int:
+    record, moved = move_session(home, args.session, args.folder, parse_sets(args.set), note=args.note,
+                                 priority=args.priority, due=args.due, by=args.by)
+    print(f"session {record['session'][:8]} -> {record.get('folder') or 'inbox'} ({len(moved)} needs moved)")
     return 0
 
 
@@ -1324,6 +1416,13 @@ def cmd_folder(args, home: Path) -> int:
 def print_folder(home: Path, ref: str) -> int:
     folder, items = folder_items(home, ref)
     print(f"{folder['name']}: {len(items)}" + (f"  ({folder['description']})" if folder.get("description") else ""))
+    sessions = load_sessions(home)
+    for record in folder_sessions(home, folder["id"]):
+        s = sessions.get(record["session"], {})
+        values = ((record.get("fields") or {}).get(folder["id"]) or {})
+        shown = ", ".join(f"{k}={v}" for k, v in values.items() if v != "")
+        print(f"  [session] {s.get('label', '?')}: {s.get('title', '')}  <{record['session'][:8]}>  {s.get('project', '')}"
+              + (f"  · {shown}" if shown else ""))
     for it in items:
         values = ((it.get("fields") or {}).get(folder["id"]) or {})
         shown = ", ".join(f"{k}={v}" for k, v in values.items() if v != "")
@@ -1542,8 +1641,20 @@ def build_parser() -> argparse.ArgumentParser:
     mv.add_argument("ref", nargs="+", help="item id or key")
     mv.add_argument("folder", help="folder id or name, or inbox")
     mv.add_argument("--set", action="append", metavar="KEY=VALUE", help="a field of that folder; repeatable")
+    mv.add_argument("--note", help="a note on the need")
+    mv.add_argument("--priority", choices=PRIORITIES)
+    mv.add_argument("--due", help="YYYY-MM-DD, tomorrow, 3d, 2w, or none")
     mv.add_argument("--project")
     mv.add_argument("--by")
+
+    ms = sub.add_parser("move-session", help="put a whole session in a folder: all its open needs, and the session itself")
+    ms.add_argument("session", help="session id or a unique start of it")
+    ms.add_argument("folder", help="folder id or name, or inbox")
+    ms.add_argument("--set", action="append", metavar="KEY=VALUE", help="a field of that folder; repeatable")
+    ms.add_argument("--note", help="a note on the session and its needs")
+    ms.add_argument("--priority", choices=PRIORITIES, help="for all its needs")
+    ms.add_argument("--due", help="for all its needs: YYYY-MM-DD, tomorrow, 3d, 2w, or none")
+    ms.add_argument("--by")
 
     dl = sub.add_parser("delay", help="move needs to Delayed until a date; they come back by themselves")
     dl.add_argument("ref", nargs="+")
@@ -1648,7 +1759,7 @@ def main(argv=None) -> int:
     commands = {
         "add": cmd_add, "reopen": cmd_reopen, "list": cmd_list, "watch": cmd_watch, "count": cmd_count,
         "open": cmd_open, "md": cmd_md, "label": cmd_label, "project": cmd_project, "setup": cmd_setup,
-        "doctor": cmd_doctor, "move": cmd_move, "link": cmd_link, "edit": cmd_edit, "folder": cmd_folder,
+        "doctor": cmd_doctor, "move": cmd_move, "move-session": cmd_move_session, "link": cmd_link, "edit": cmd_edit, "folder": cmd_folder,
         "delay": lambda a, h: cmd_move(argparse.Namespace(**vars(a), folder="delayed", set=None), h),
         "archive": lambda a, h: cmd_move(argparse.Namespace(**vars(a), folder="archived", set=None, to=None), h),
     }
