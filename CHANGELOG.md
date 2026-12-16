@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- VS Code: folders are now a **Folders** group at the end of the "Waiting on you" tree, so they show without a second sidebar section (#7). `waitingOnYou.showFolders` hides the group.
+- Fixes from the 0.2.0 review (#11): an unreadable `config.json` is never overwritten (it was, on the next new folder or project); a need left in Done or Archived by an older version shows again; `add --folder` checks the folder and its fields before it writes; number fields take only finite decimal numbers; malformed folder `fields` are skipped; folder lookup matches the id before a name; folder icons keep their colour; Undo after Done or Dismiss puts a need back in its folder; Python and JavaScript agree on dates, number formats, labels and `counts`.
+
 ## 0.2.0
 
 - Folders (#3): built-in **Delayed** (needs come back by themselves on their date), **Done** and **Archived**, and your own folders with a name, colour, icon, typed fields (text, date, number, choice), a counts / does-not-count rule and links to other folders. CLI: `folder list/add/edit`, `move`, `delay`, `archive`, `list --folder`. VS Code: a Folders view and Move, Delay, Archive and Restore actions.

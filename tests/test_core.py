@@ -521,6 +521,54 @@ class Folders(StoreCase):
             self.assertEqual(woy.main(["delay", "nothing", "--to", "tomorrow"]), 1)
 
 
+class ReviewFixes(StoreCase):
+    def test_unreadable_config_is_never_overwritten(self):
+        cfg = self.home / "config.json"
+        cfg.write_text('{"projects": [],}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            woy.save_folder(self.home, "x", create=True, name="X")
+        with redirect_stdout(io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertEqual(woy.main(["project", "add", "P", "/p"]), 1)
+            self.assertEqual(woy.main(["folder", "add", "X"]), 1)
+        self.assertEqual(cfg.read_text(encoding="utf-8"), '{"projects": [],}')
+        self.assertEqual(woy.load_config(self.home)["projects"], [])  # readers still work
+
+    def test_stale_folder_does_not_hide_a_need(self):
+        self.hook("UserPromptSubmit", prompt="go")
+        item, _ = woy.add_item(self.home, kind="action", title="Reopened by 0.1.0", session="s1", cwd=self.root)
+        stored = woy.find_item(self.home, item["id"])
+        stored["folder"] = "done"  # what an older version leaves after reopening
+        woy.write_json(woy.item_path(self.home, "open", item["id"]), stored)
+        view = woy.build_view(self.home)
+        self.assertIn(item["id"], [i["id"] for p in view["projects"] for e in p["sessions"] for i in e["items"]])
+        self.assertEqual(next(f for f in view["folders"] if f["id"] == "done")["count"], 0)
+        self.assertEqual(woy.folder_of({"status": "done", "folder": "vendor"}), "done")
+        self.assertEqual(woy.folder_of({"status": "dismissed"}), "archived")
+
+    def test_add_with_folder_checks_first(self):
+        with self.assertRaises(ValueError):
+            woy.add_item(self.home, kind="action", title="T", folder="delayed", cwd=self.root)
+        with self.assertRaises(LookupError):
+            woy.add_item(self.home, kind="action", title="T", folder="nowhere", cwd=self.root)
+        self.assertEqual(woy.load_items(self.home), [])
+
+    def test_numbers_dates_labels_lookup_fields(self):
+        num = {"key": "n", "type": "number"}
+        for bad in ("inf", "nan", "1e400", "0x10", "1_000", "Infinity"):
+            with self.assertRaises(ValueError):
+                woy.parse_field(num, bad)
+        self.assertEqual((woy.parse_field(num, "12.5"), woy.parse_field(num, "1e3")), (12.5, 1000))
+        for bad in ("20261216", "99999999w"):
+            with self.assertRaises(ValueError):
+                woy.parse_date(bad)
+        self.assertEqual(woy.parse_field_spec("myKey")["label"], "MyKey")
+        folders = woy.load_folders({"folders": [{"id": "later", "name": "someday"},
+                                                {"id": "someday", "name": "Someday", "fields": {"key": "x"}, "counts": None}]})
+        someday = woy.find_folder(folders, "someday")
+        self.assertEqual((someday["id"], someday["fields"]), ("someday", []))
+        self.assertEqual(woy.item_state({"folder": "someday", "status": "open"}, {f["id"]: f for f in folders}, "2026-01-01"),
+                         (True, False))  # counts: null counts, as in JavaScript
+
 class Parity(unittest.TestCase):
     """The fixture the extension's tests read (tests/parity_fixture.py) gives the view the Python side expects."""
 

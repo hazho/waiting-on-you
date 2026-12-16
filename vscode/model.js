@@ -14,7 +14,25 @@ function defaultHome() {
   return process.env.WAITING_ON_YOU_HOME || path.join(os.homedir(), '.waiting-on-you');
 }
 function readJson(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  try { return readJsonStrict(file); } catch { return null; }
+}
+// Like readJson, but a file that exists and cannot be read or parsed (after a few tries) throws.
+function readJsonStrict(file) {
+  for (let i = 0; ; i++) {
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+      if (e.code === 'ENOENT') return null;
+      if (i >= 4) throw e;
+      sleepMs(30);
+      continue;
+    }
+    try { return JSON.parse(text); } catch (e) {
+      if (i >= 4) throw new Error(`${file} is not valid JSON; fix it first (nothing was changed)`);
+      sleepMs(30);
+    }
+  }
 }
 function readDir(dir) {
   let names;
@@ -112,6 +130,9 @@ const BUILTIN_FOLDERS = [
   },
 ];
 const RESOLVED_FOLDER = { done: 'done', archived: 'archived', dismissed: 'archived' };
+const RESOLVING = new Set(BUILTIN_FOLDERS.filter((f) => f.resolves).map((f) => f.id));
+const NUMBER_RE = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
+const MAX_RELATIVE_DAYS = 36500;
 
 function pad2(n) { return String(n).padStart(2, '0'); }
 function dateIso(d) { return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; }
@@ -124,7 +145,11 @@ function parseDate(value, today) {
   if (v === 'today') return plus(0);
   if (v === 'tomorrow') return plus(1);
   const m = /^\+?(\d+)\s*([dw])$/.exec(v);
-  if (m) return plus(Number(m[1]) * (m[2] === 'w' ? 7 : 1));
+  if (m) {
+    const days = Number(m[1]) * (m[2] === 'w' ? 7 : 1);
+    if (days > MAX_RELATIVE_DAYS) throw new Error(`too far ahead: "${value}" (at most ${MAX_RELATIVE_DAYS} days)`);
+    return plus(days);
+  }
   const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v);
   if (iso) {
     const d = new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
@@ -140,13 +165,18 @@ function loadFolders(cfg) {
     if (!f || typeof f !== 'object' || !f.id) continue;
     const id = String(f.id);
     const base = byId.get(id);
+    const fields = cleanFields(f.fields);
     if (base && base.builtin) {
       for (const k of ['name', 'color', 'icon', 'description', 'depends_on', 'related_to']) if (k in f) base[k] = f[k];
       const known = new Set(base.fields.map((x) => x.key));
-      base.fields = base.fields.concat((f.fields || []).filter((x) => x && typeof x === 'object' && !known.has(x.key)));
+      base.fields = base.fields.concat(fields.filter((x) => !known.has(x.key)));
       continue;
     }
     const entry = { name: id, color: '', icon: 'folder', description: '', counts: true, fields: [], depends_on: [], related_to: [], ...f };
+    entry.fields = fields;
+    for (const k of ['depends_on', 'related_to']) {
+      entry[k] = Array.isArray(entry[k]) ? entry[k].filter((x) => typeof x === 'string' || typeof x === 'number').map(String) : [];
+    }
     delete entry.resolves;
     entry.builtin = false;
     byId.set(id, entry);
@@ -155,14 +185,22 @@ function loadFolders(cfg) {
   return order.map((id) => byId.get(id));
 }
 
-function findFolder(folders, ref) {
-  const r = String(ref || '').trim().toLowerCase();
-  return folders.find((f) => f.id.toLowerCase() === r || String(f.name || '').toLowerCase() === r) || null;
+function cleanFields(value) {
+  return Array.isArray(value) ? value.filter((x) => x && typeof x === 'object' && typeof x.key === 'string' && x.key) : [];
 }
 
+function findFolder(folders, ref) {
+  const r = String(ref || '').trim().toLowerCase();
+  return folders.find((f) => f.id.toLowerCase() === r) || folders.find((f) => String(f.name || '').toLowerCase() === r) || null;
+}
+
+// An open need is never in a resolving folder (Done, Archived): if an older version left one there, it is in
+// the inbox. A resolved need is in its folder when that folder resolves, else in the folder of its status.
 function folderOf(item) {
-  if (item.folder) return item.folder;
-  return item.status && item.status !== 'open' ? (RESOLVED_FOLDER[item.status] || '') : '';
+  const fid = item.folder || '';
+  const status = item.status || 'open';
+  if (status === 'open') return RESOLVING.has(fid) ? '' : fid;
+  return RESOLVING.has(fid) ? fid : (RESOLVED_FOLDER[status] || 'archived');
 }
 
 function parseField(field, raw, today) {
@@ -170,8 +208,9 @@ function parseField(field, raw, today) {
   const label = field.label || field.key;
   if (field.type === 'date') return parseDate(raw, today);
   if (field.type === 'number') {
-    const n = Number(String(raw).trim());
-    if (String(raw).trim() === '' || Number.isNaN(n)) throw new Error(`${label}: not a number: "${raw}"`);
+    const text = String(raw).trim();
+    const n = NUMBER_RE.test(text) ? Number(text) : NaN;
+    if (!Number.isFinite(n)) throw new Error(`${label}: not a number: "${raw}"`);
     return n;
   }
   if (field.type === 'choice') {
@@ -187,14 +226,14 @@ function applyFields(folder, current, values, today) {
   const known = new Map((folder.fields || []).map((f) => [f.key, f]));
   for (const [k, v] of Object.entries(values || {})) out[k] = parseField(known.get(k) || { key: k, type: 'text' }, v, today);
   for (const f of folder.fields || []) {
-    if (f.required && (out[f.key] === undefined || out[f.key] === '')) throw new Error(`${folder.name} needs ${f.label || f.key}`);
+    if (f.required && (out[f.key] === undefined || out[f.key] === null || out[f.key] === '')) throw new Error(`${folder.name} needs ${f.label || f.key}`);
   }
   return out;
 }
 
 // [waitsNow, back]: whether an open need waits on you today, and whether it came back from a folder with an "until" date.
 function itemState(item, foldersById, today) {
-  const fid = item.folder || '';
+  const fid = folderOf(item);
   const folder = fid ? foldersById.get(fid) : null;
   if (!folder) return [true, false];
   if (folder.until) {
@@ -206,7 +245,7 @@ function itemState(item, foldersById, today) {
 
 function itemFlags(item, foldersById, openRefs, today) {
   const blocked = (item.depends_on || []).filter((d) => openRefs.has(d) && openRefs.get(d).id !== item.id).map((d) => openRefs.get(d).id);
-  const folder = foldersById.get(item.folder || '');
+  const folder = foldersById.get(folderOf(item));
   return {
     folder: folder ? folder.id : '', blocked_by: blocked,
     overdue: Boolean(item.due) && item.due < today, back: itemState(item, foldersById, today)[1],
@@ -226,7 +265,7 @@ function folderCounts(home, folders, openItems, today) {
   const counts = new Map(folders.map((f) => [f.id, [0, 0]]));
   const byId = new Map(folders.map((f) => [f.id, f]));
   for (const it of openItems) {
-    const c = counts.get(it.folder || '');
+    const c = counts.get(folderOf(it));
     if (!c) continue;
     c[0] += 1;
     if (itemState(it, byId, today)[1]) c[1] += 1;
@@ -250,10 +289,11 @@ function folderItems(home, ref, today) {
     items.sort((a, b) => parseIso(b.resolved || b.updated) - parseIso(a.resolved || a.updated));
     return { folder, items };
   }
-  const items = readDir(path.join(home, 'items', 'open')).filter((it) => (it.folder || '') === folder.id);
+  const items = readDir(path.join(home, 'items', 'open')).filter((it) => folderOf(it) === folder.id);
   if (folder.until) {
     const when = (it) => String(((it.fields || {})[folder.id] || {})[folder.until] || '');
-    items.sort((a, b) => (when(a) < when(b) ? -1 : when(a) > when(b) ? 1 : (String(a.created) < String(b.created) ? -1 : 1)));
+    const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+    items.sort((a, b) => cmp(when(a), when(b)) || cmp(String(a.created || ''), String(b.created || '')));
   } else {
     items.sort(itemOrder);
   }
@@ -374,7 +414,8 @@ function parseFieldSpec(spec) {
 // Adds a user folder to config.json (built-in ids and existing ids are refused).
 function addFolder(home, { name, color = '', icon = 'folder', description = '', counts = true, fields = [] }) {
   const file = path.join(home, 'config.json');
-  const cfg = readJson(file) || {};
+  const cfg = readJsonStrict(file) || {};
+  if (typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error(`${file} is not a JSON object; fix it first (nothing was changed)`);
   if (!Array.isArray(cfg.projects)) cfg.projects = [];
   if (!Array.isArray(cfg.folders)) cfg.folders = [];
   const id = slug(name);
@@ -604,7 +645,7 @@ function badgeText(n) {
 }
 
 module.exports = {
-  STATE_ORDER, defaultHome, readJson, readDir, safeName, isoNow, parseIso, age, cleanPath, pathKey,
+  STATE_ORDER, defaultHome, readJson, readJsonStrict, readDir, safeName, isoNow, parseIso, age, cleanPath, pathKey,
   resolveLink, effectiveState, buildView, summarize, globToRegex, listDocs, moveItem, resolveItem,
   reopenItem, installCore, versionOf, colorId, fillTemplate, badgeText,
   PRIORITIES, BUILTIN_FOLDERS, INBOX, todayIso, parseDate, loadFolders, findFolder, folderOf, parseField, applyFields,

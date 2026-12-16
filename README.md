@@ -126,7 +126,7 @@ waiting-on-you delay release-notes --to 3d --reason "after the freeze"
 
 A need in your own folder still counts as waiting, unless the folder was made with `--no-count`. Every need can also have a **priority** (urgent, high, normal, low; the list is ordered by it), a **due** date (shown red when overdue), and links to other needs: **depends on** (it shows as blocked while the other is open) and **related to**. Agents can set all of these with `add --folder --set --priority --due --depends-on --related-to`.
 
-In VS Code, the **Folders** view lists each folder with its needs; right-click a need to move, delay, archive, restore, link, set its due date or priority.
+In VS Code, the **Folders** group at the end of the "Waiting on you" tree lists each folder with its needs (`waitingOnYou.showFolders` hides it); right-click a need to move, delay, archive, restore, link, set its due date or priority.
 
 ## Appearance (VS Code)
 
