@@ -78,6 +78,63 @@ test('colours and badges', () => {
   assert.strictEqual(m.badgeText(250), '99');
 });
 
+test('dates', () => {
+  assert.strictEqual(m.parseDate('tomorrow', '2026-12-31'), '2027-01-01');
+  assert.strictEqual(m.parseDate('3d', '2026-12-30'), '2027-01-02');
+  assert.strictEqual(m.parseDate('2w', '2026-12-01'), '2026-12-15');
+  assert.strictEqual(m.parseDate('2026-02-03'), '2026-02-03');
+  assert.throws(() => m.parseDate('2026-02-30'));
+  assert.throws(() => m.parseDate('next friday'));
+});
+
+test('folders: built-ins, overrides, own folders', () => {
+  const folders = m.loadFolders({ folders: [{ id: 'delayed', name: 'Later', counts: true, fields: [{ key: 'who', type: 'text' }] },
+    { id: 'vendor', name: 'Waiting for vendor' }] });
+  assert.deepStrictEqual(folders.map((f) => f.id), ['delayed', 'done', 'archived', 'vendor']);
+  assert.strictEqual(folders[0].name, 'Later');
+  assert.strictEqual(folders[0].counts, false);
+  assert.deepStrictEqual(folders[0].fields.map((f) => f.key), ['delayed_to', 'reason', 'who']);
+  assert.strictEqual(m.findFolder(folders, 'waiting FOR vendor').id, 'vendor');
+  assert.deepStrictEqual(m.parseFieldSpec('eta:date:ETA!'), { key: 'eta', label: 'ETA', type: 'date', required: true });
+  assert.deepStrictEqual(m.parseFieldSpec('size:choice=s|m').choices, ['s', 'm']);
+  assert.throws(() => m.parseFieldSpec('bad key'));
+});
+
+test('move to folders, delay, resolve and back', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-'));
+  fs.mkdirSync(path.join(home, 'items', 'open'), { recursive: true });
+  const put = (id, extra = {}) => fs.writeFileSync(path.join(home, 'items', 'open', `${id}.json`),
+    JSON.stringify({ id, title: id, status: 'open', session: '', project: 'P', created: `2026-12-16T00:00:0${id.length}Z`, ...extra }));
+  put('a');
+  put('bb', { priority: 'urgent' });
+  assert.throws(() => m.moveToFolder(home, 'a', 'delayed', {}));
+  m.moveToFolder(home, 'a', 'Delayed', { delayed_to: '2999-01-01', reason: 'later' });
+  let view = m.buildView(home);
+  assert.deepStrictEqual(view.projects[0].sessions[0].items.map((i) => i.id), ['bb']);
+  assert.deepStrictEqual(view.folders.find((f) => f.id === 'delayed'), { id: 'delayed', name: 'Delayed', color: 'yellow', icon: 'watch', count: 1, back: 0 });
+  view = m.buildView(home, { today: '3000-01-01' });
+  const items = view.projects[0].sessions[0].items;
+  assert.deepStrictEqual(items.map((i) => i.id), ['bb', 'a']);
+  assert.strictEqual(items[1]._flags.back, true);
+  const done = m.moveToFolder(home, 'a', 'done', { note: 'shipped' });
+  assert.deepStrictEqual([done.status, done.folder, done.note], ['done', 'done', 'shipped']);
+  assert.ok(fs.existsSync(path.join(home, 'items', 'resolved', 'a.json')));
+  assert.deepStrictEqual(m.folderItems(home, 'done').items.map((i) => i.id), ['a']);
+  const back = m.moveToFolder(home, 'a', 'inbox');
+  assert.deepStrictEqual([back.status, back.folder], ['open', '']);
+  m.linkItem(home, 'bb', ['a', 'bb']);
+  view = m.buildView(home);
+  const bb = view.projects[0].sessions[0].items.find((i) => i.id === 'bb');
+  assert.deepStrictEqual(bb._flags.blocked_by, ['a']);
+  m.editItem(home, 'a', { due: '2000-01-01', priority: 'low' });
+  view = m.buildView(home);
+  assert.strictEqual(view.projects[0].sessions[0].items.find((i) => i.id === 'a')._flags.overdue, true);
+  const f = m.addFolder(home, { name: 'Waiting for vendor', color: 'purple', fields: [m.parseFieldSpec('eta:date')] });
+  assert.strictEqual(f.id, 'waiting-for-vendor');
+  assert.throws(() => m.addFolder(home, { name: 'Waiting for vendor' }));
+  assert.throws(() => m.addFolder(home, { name: 'Done' }));
+});
+
 test('same view as the Python side', { skip: !process.env.PARITY_DIR && 'PARITY_DIR not set' }, () => {
   const dir = process.env.PARITY_DIR;
   const expected = JSON.parse(fs.readFileSync(path.join(dir, 'expected.json'), 'utf8'));

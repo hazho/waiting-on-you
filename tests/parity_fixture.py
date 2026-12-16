@@ -16,7 +16,9 @@ def write(base: Path) -> dict:
     work = base / "work"
     (work / "alpha" / "wt-1").mkdir(parents=True, exist_ok=True)
     (work / "beta").mkdir(parents=True, exist_ok=True)
-    woy.save_config(home, {"projects": [{"name": "Alpha", "root": str(work / "alpha")}]})
+    woy.save_config(home, {"projects": [{"name": "Alpha", "root": str(work / "alpha")}],
+                           "folders": [{"id": "vendor", "name": "Vendor", "color": "purple"},
+                                       {"id": "someday", "name": "Someday", "counts": False}]})
 
     def hook(event, sid, cwd, tool="claude-code", **extra):
         woy.handle_hook(dict({"hook_event_name": event, "session_id": sid, "cwd": str(cwd)}, **extra),
@@ -33,6 +35,17 @@ def write(base: Path) -> dict:
     woy.write_json(woy.session_path(home, "b-old"), old)
     woy.add_item(home, kind="approval", title="Ship it?", session="a-busy", cwd=str(work / "alpha"))
     woy.add_item(home, kind="action", title="No session", session="", project="Alpha", cwd=str(work / "alpha"))
+    alpha = str(work / "alpha")
+
+    def need(title, **kw):
+        return woy.add_item(home, kind="action", title=title, session="a-busy", cwd=alpha, **kw)[0]
+
+    need("Urgent fix", priority="urgent")
+    need("Later", folder="delayed", values={"delayed_to": "2999-01-01"})
+    need("Back today", folder="delayed", values={"delayed_to": "2000-01-01", "reason": "was waiting"})
+    need("Parts", folder="vendor")
+    need("Maybe", folder="someday")
+    woy.move_item(home, need("Finished")["id"], "done", {"note": "ok"})
     expected = woy.summarize(woy.build_view(home))
     (base / "expected.json").write_text(json.dumps(expected, indent=1), encoding="utf-8")
     return expected

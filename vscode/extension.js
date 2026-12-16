@@ -26,6 +26,7 @@ const RESUME = { 'claude-code': (id) => `claude --resume ${id}`, codex: (id) => 
 const SCHEME = 'waiting-on-you';
 const WIN = process.platform === 'win32';
 const REPO = 'https://github.com/hazho/waiting-on-you';
+const TREE_STATE = { view: null, known: null };
 
 function setting(name, fallback) {
   const v = vscode.workspace.getConfiguration('waitingOnYou').get(name);
@@ -86,6 +87,7 @@ function itemTooltip(it) {
   const md = new vscode.MarkdownString(undefined, true);
   md.appendMarkdown(`**${it.title}**\n\n*${it.kind}*: ${KIND_HELP[it.kind] || ''} · added ${m.age(it.created)} ago by ${it.by || 'agent'}`);
   if (it.refs && it.refs.length) md.appendMarkdown(` · ${it.refs.join(', ')}`);
+  itemExtraTooltip(md, it);
   if (it.detail) md.appendMarkdown(`\n\n---\n\n${it.detail.slice(0, 1500)}`);
   return md;
 }
@@ -139,7 +141,7 @@ function itemNode(p, e, it, where = 'tree') {
     title: it.title || '(no title)', kind: it.kind, age: m.age(it.created), key: it.key || it.id,
     refs: (it.refs || []).join(', '), session: e.session.label || 'no session', project: p.name,
   };
-  const color = style('need', 'color', '');
+  const color = needColor(it);
   const text = m.fillTemplate(style('need', 'label', '{title}'), values) || values.title;
   const ti = new vscode.TreeItem(text, COLLAPSE.None);
   ti.id = `item:${it.id}`;
@@ -147,7 +149,7 @@ function itemNode(p, e, it, where = 'tree') {
   let description = m.fillTemplate(template, values);
   if (where === 'project' && !template.includes('{session}')) description = m.fillTemplate('{d} · {session}', { d: description, session: values.session });
   if (where === 'flat' && !template.includes('{project}')) description = m.fillTemplate('{d} · {project} / {session}', { d: description, project: p.name, session: values.session });
-  ti.description = description;
+  ti.description = [description, needMarks(it)].filter(Boolean).join(' · ');
   ti.iconPath = themeIcon(icons[it.kind] || 'circle-outline', color);
   decorate(ti, 'need', it.id, color, '');
   ti.contextValue = it.refs && it.refs.length ? 'item-refs' : 'item';
@@ -193,6 +195,154 @@ class NeedsProvider {
     if (node.kind === 'session' && layout === 'projects/sessions/needs') return node.e.items.map((it) => itemNode(node.p, node.e, it));
     return [];
   }
+}
+
+// ------------------------------------------------------------------ folders: marks on needs, the Folders view, actions
+
+function folderDefs() { return (TREE_STATE.view && TREE_STATE.view.folderDefs) || m.loadFolders(m.readJson(path.join(storeHome(), 'config.json')) || {}); }
+
+function folderValues(it, folderId) { return ((it.fields || {})[folderId]) || {}; }
+
+function valuesText(folder, values) {
+  return (folder.fields || []).filter((f) => values[f.key] !== undefined && values[f.key] !== '')
+    .map((f) => (f.type === 'date' && folder.until === f.key ? `until ${values[f.key]}` : String(values[f.key]))).join(' · ');
+}
+
+// Short marks after a need in the main tree: back from Delayed, its folder, priority, due date, blocked.
+function needMarks(it) {
+  const flags = it._flags || {};
+  const defs = new Map(folderDefs().map((f) => [f.id, f]));
+  const marks = [];
+  if (flags.back) marks.push(`back from ${(defs.get(it.folder) || {}).name || it.folder}`);
+  else if (flags.folder) marks.push((defs.get(flags.folder) || {}).name || flags.folder);
+  if (it.priority && it.priority !== 'normal') marks.push(it.priority);
+  if (it.due) marks.push(flags.overdue ? `overdue ${it.due}` : `due ${it.due}`);
+  if (flags.blocked_by && flags.blocked_by.length) marks.push('blocked');
+  return marks.join(' · ');
+}
+
+// Colour of a need: the user's need colour, else red when overdue, else its folder's colour.
+function needColor(it) {
+  const own = style('need', 'color', '');
+  if (own) return own;
+  const flags = it._flags || {};
+  if (flags.overdue) return 'errorForeground';
+  const folder = folderDefs().find((f) => f.id === (flags.folder || it.folder));
+  return folder ? folder.color : '';
+}
+
+function itemExtraTooltip(md, it) {
+  const defs = folderDefs();
+  const folder = defs.find((f) => f.id === m.folderOf(it));
+  if (folder) {
+    md.appendMarkdown(`\n\n**${folder.name}**`);
+    const values = folderValues(it, folder.id);
+    for (const f of folder.fields || []) if (values[f.key] !== undefined && values[f.key] !== '') md.appendMarkdown(` · ${f.label || f.key}: ${values[f.key]}`);
+  }
+  const extra = [];
+  if (it.priority && it.priority !== 'normal') extra.push(`priority ${it.priority}`);
+  if (it.due) extra.push(`due ${it.due}`);
+  if (it.depends_on && it.depends_on.length) extra.push(`depends on ${it.depends_on.join(', ')}`);
+  if (it.related_to && it.related_to.length) extra.push(`related to ${it.related_to.join(', ')}`);
+  if (it._flags && it._flags.blocked_by && it._flags.blocked_by.length) extra.push(`**blocked by ${it._flags.blocked_by.join(', ')}**`);
+  if (extra.length) md.appendMarkdown(`\n\n${extra.join(' · ')}`);
+}
+
+class FoldersProvider {
+  constructor(state) {
+    this.state = state;
+    this.emitter = new vscode.EventEmitter();
+    this.onDidChangeTreeData = this.emitter.event;
+  }
+  fire() { this.emitter.fire(undefined); }
+  getTreeItem(node) { return node.treeItem; }
+  getChildren(node) {
+    const view = this.state.view;
+    if (!view) return [];
+    if (!node) {
+      const counts = new Map((view.folders || []).map((f) => [f.id, f]));
+      return (view.folderDefs || []).map((f) => {
+        const c = counts.get(f.id) || { count: 0, back: 0 };
+        const ti = new vscode.TreeItem(f.name, c.count ? COLLAPSE.Collapsed : COLLAPSE.None);
+        ti.id = `folder:${f.id}`;
+        ti.description = [c.count ? `${c.count}` : '', c.back ? `${c.back} back` : '', f.resolves ? 'resolved' : (f.until ? `until ${f.until}` : (f.counts === false ? 'not counted' : ''))]
+          .filter(Boolean).join(' · ');
+        ti.iconPath = themeIcon(f.icon || 'folder', f.color);
+        decorate(ti, 'folder', f.id, f.color, '');
+        const links = ['depends_on', 'related_to'].filter((k) => (f[k] || []).length).map((k) => `${k.replace('_', ' ')} ${f[k].join(', ')}`);
+        ti.tooltip = [f.description, (f.fields || []).map((x) => `${x.label || x.key} (${x.type}${x.required ? ', required' : ''})`).join(', '), ...links].filter(Boolean).join('\n');
+        ti.contextValue = f.builtin ? 'folder-builtin' : 'folder';
+        return { kind: 'folder', folder: f, treeItem: ti };
+      });
+    }
+    if (node.kind === 'folder') {
+      let result;
+      try { result = m.folderItems(storeHome(), node.folder.id); } catch { return []; }
+      return result.items.slice(0, 200).map((it) => {
+        const ti = new vscode.TreeItem(it.title || '(no title)', COLLAPSE.None);
+        ti.id = `fitem:${node.folder.id}:${it.id}`;
+        ti.description = [valuesText(node.folder, folderValues(it, node.folder.id)), it.project].filter(Boolean).join(' · ');
+        ti.iconPath = themeIcon(KIND_ICON[it.kind] || 'circle-outline', node.folder.color);
+        ti.tooltip = itemTooltip(it);
+        ti.contextValue = it.status && it.status !== 'open' ? 'fitem-resolved' : 'fitem';
+        const n = { kind: 'item', p: { name: it.project, conf: findConf(it.project) }, e: { session: { id: it.session || '', label: '' } }, it, treeItem: ti };
+        ti.command = { command: 'waitingOnYou.showItem', title: 'Show need', arguments: [n] };
+        return n;
+      });
+    }
+    return [];
+  }
+}
+
+// Asks for each field of a folder (date, number, choice or text) and returns the values, or undefined when cancelled.
+async function askFields(folder, it) {
+  const current = it ? folderValues(it, folder.id) : {};
+  const values = {};
+  for (const f of folder.fields || []) {
+    const label = `${folder.name}: ${f.label || f.key}${f.required ? '' : ' (optional)'}`;
+    let v;
+    if (f.type === 'choice') {
+      const items = (f.choices || []).map((c) => ({ label: c }));
+      if (!f.required) items.unshift({ label: '', description: '(none)' });
+      const pick = await vscode.window.showQuickPick(items, { placeHolder: label });
+      if (!pick) return undefined;
+      v = pick.label;
+    } else {
+      v = await vscode.window.showInputBox({
+        prompt: label,
+        value: current[f.key] !== undefined ? String(current[f.key]) : '',
+        placeHolder: f.type === 'date' ? 'YYYY-MM-DD, tomorrow, 3d, 2w' : '',
+        validateInput: (text) => {
+          if (f.required && !text.trim()) return `${f.label || f.key} is required`;
+          try { m.parseField(f, text); return undefined; } catch (err) { return err.message; }
+        },
+      });
+      if (v === undefined) return undefined;
+    }
+    values[f.key] = v;
+  }
+  return values;
+}
+
+async function pickFolder(it) {
+  const items = [{ label: '$(inbox) Inbox', description: 'out of every folder', id: m.INBOX }];
+  for (const f of folderDefs()) {
+    if (it && m.folderOf(it) === f.id) continue;
+    items.push({ label: `$(${f.icon || 'folder'}) ${f.name}`, description: f.description || '', id: f.id });
+  }
+  const pick = await vscode.window.showQuickPick(items, { placeHolder: `Move "${it ? it.title : ''}" to...` });
+  return pick && pick.id;
+}
+
+async function pickOtherNeed(it, placeHolder) {
+  const view = TREE_STATE.view;
+  const items = [];
+  for (const p of (view ? view.projects : [])) for (const e of p.sessions) for (const other of e.items) {
+    if (other.id !== it.id) items.push({ label: other.title, description: `${p.name} / ${e.session.label || 'no session'}`, id: other.key || other.id });
+  }
+  if (!items.length) { vscode.window.showInformationMessage('Waiting On You: no other open need to link.'); return undefined; }
+  const pick = await vscode.window.showQuickPick(items, { placeHolder });
+  return pick && pick.id;
 }
 
 // ------------------------------------------------------------------ tree: project docs
@@ -288,6 +438,18 @@ function itemMarkdown(id) {
     `Added ${it.created || '?'} by ${it.by || 'agent'} · updated ${it.updated || '?'} · id \`${it.id}\`${it.key ? ` · key \`${it.key}\`` : ''}`,
   ];
   if (refs.length) lines.push('', `Links: ${refs.join(', ')}`);
+  const folder = folderDefs().find((f) => f.id === m.folderOf(it));
+  if (folder) {
+    const values = folderValues(it, folder.id);
+    const shown = (folder.fields || []).filter((f) => values[f.key] !== undefined && values[f.key] !== '').map((f) => `${f.label || f.key}: ${values[f.key]}`);
+    lines.push('', `Folder: **${folder.name}**${shown.length ? ` · ${shown.join(' · ')}` : ''}`);
+  }
+  const facts = [];
+  if (it.priority && it.priority !== 'normal') facts.push(`priority **${it.priority}**`);
+  if (it.due) facts.push(`due **${it.due}**`);
+  if (it.depends_on && it.depends_on.length) facts.push(`depends on ${it.depends_on.map((x) => `\`${x}\``).join(', ')}`);
+  if (it.related_to && it.related_to.length) facts.push(`related to ${it.related_to.map((x) => `\`${x}\``).join(', ')}`);
+  if (facts.length) lines.push('', facts.join(' · '));
   if (it.note) lines.push('', `**Note:** ${it.note}`);
   if (it.detail) lines.push('', '## Detail', '', it.detail);
   if (it.history && it.history.length) {
@@ -382,17 +544,19 @@ async function findPython() {
 // ------------------------------------------------------------------ activation
 
 function activate(context) {
-  const state = { view: null, known: null };
+  const state = TREE_STATE;
   const needs = new NeedsProvider(state);
   const docs = new DocsProvider();
+  const folders = new FoldersProvider(state);
   const previews = new PreviewProvider();
   const output = vscode.window.createOutputChannel('Waiting On You');
   const needsView = vscode.window.createTreeView('waitingOnYou.needs', { treeDataProvider: needs, showCollapseAll: true });
   const docsView = vscode.window.createTreeView('waitingOnYou.docs', { treeDataProvider: docs, showCollapseAll: true });
+  const foldersView = vscode.window.createTreeView('waitingOnYou.folders', { treeDataProvider: folders, showCollapseAll: true });
   const status = vscode.window.createStatusBarItem('waitingOnYou.status', vscode.StatusBarAlignment.Left, 100);
   status.name = 'Waiting On You';
   status.command = 'waitingOnYou.focus';
-  context.subscriptions.push(needsView, docsView, status, output,
+  context.subscriptions.push(needsView, docsView, foldersView, status, output,
     vscode.workspace.registerTextDocumentContentProvider(SCHEME, previews),
     vscode.window.registerFileDecorationProvider(new NodeDecorations()));
 
@@ -426,6 +590,7 @@ function activate(context) {
     const view = m.buildView(storeHome(), { idleHours: Number(setting('idleHours', 12)) });
     state.view = view;
     needs.fire();
+    folders.fire();
     previews.fire();
     const n = view.count;
     needsView.badge = n ? { value: n, tooltip: `${n} waiting on you` } : undefined;
@@ -527,7 +692,105 @@ function activate(context) {
     refresh();
   };
 
+  const afterMove = async (moved, previous, label) => {
+    refresh();
+    if (!moved) { vscode.window.showWarningMessage('Waiting On You: this need is gone from the store.'); return; }
+    const pick = await vscode.window.showInformationMessage(`Waiting On You: ${label}: ${moved.title}`, 'Undo');
+    if (pick !== 'Undo') return;
+    try { m.moveToFolder(storeHome(), moved.id, previous || m.INBOX, {}); } catch (err) { vscode.window.showErrorMessage(`Waiting On You: ${err.message}`); }
+    refresh();
+  };
+  const moveNode = async (node, folderId, preset) => {
+    if (!node || !node.it) return;
+    const it = node.it;
+    const target = folderId || await pickFolder(it);
+    if (!target) return;
+    const folder = target === m.INBOX ? null : m.findFolder(folderDefs(), target);
+    let values = preset || {};
+    if (folder && !preset) {
+      const asked = await askFields(folder, it);
+      if (asked === undefined) return;
+      values = asked;
+    }
+    const previous = m.folderOf(it) || m.INBOX;
+    try {
+      await afterMove(m.moveToFolder(storeHome(), it.id, target, values), previous, `moved to ${folder ? folder.name : 'Inbox'}`);
+    } catch (err) {
+      vscode.window.showErrorMessage(`Waiting On You: ${err.message}`);
+    }
+  };
+  const linkNode = async (node, kind) => {
+    if (!node || !node.it) return;
+    const other = await pickOtherNeed(node.it, kind === 'depends' ? `"${node.it.title}" waits for...` : `"${node.it.title}" is related to...`);
+    if (!other) return;
+    m.linkItem(storeHome(), node.it.id, kind === 'depends' ? [other] : [], kind === 'depends' ? [] : [other]);
+    refresh();
+  };
+  const unlinkNode = async (node) => {
+    if (!node || !node.it) return;
+    const items = [...(node.it.depends_on || []).map((x) => ({ label: x, description: 'depends on', kind: 'depends' })),
+      ...(node.it.related_to || []).map((x) => ({ label: x, description: 'related to', kind: 'related' }))];
+    if (!items.length) { vscode.window.showInformationMessage('Waiting On You: this need has no links.'); return; }
+    const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Remove which link?' });
+    if (!pick) return;
+    m.linkItem(storeHome(), node.it.id, pick.kind === 'depends' ? [pick.label] : [], pick.kind === 'depends' ? [] : [pick.label], true);
+    refresh();
+  };
+  const newFolder = async () => {
+    const name = await vscode.window.showInputBox({ prompt: 'New folder: name', placeHolder: 'Waiting for vendor' });
+    if (!name || !name.trim()) return;
+    const colors = ['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'gray', 'none'];
+    const color = await vscode.window.showQuickPick(colors, { placeHolder: 'Colour' });
+    if (!color) return;
+    const icon = await vscode.window.showInputBox({ prompt: 'Icon (a codicon name)', value: 'folder' });
+    if (icon === undefined) return;
+    const counts = await vscode.window.showQuickPick(['Yes: its needs wait on me', 'No: keep them out of the count'], { placeHolder: 'Do its needs count as waiting on you?' });
+    if (!counts) return;
+    const spec = await vscode.window.showInputBox({
+      prompt: 'Fields (optional), comma separated: KEY[:TYPE[:LABEL]][!]', placeHolder: 'eta:date:ETA!, size:choice=s|m|l, contact:text',
+      validateInput: (text) => { try { text.split(',').filter((x) => x.trim()).forEach(m.parseFieldSpec); return undefined; } catch (err) { return err.message; } },
+    });
+    if (spec === undefined) return;
+    try {
+      const fields = spec.split(',').filter((x) => x.trim()).map(m.parseFieldSpec);
+      const made = m.addFolder(storeHome(), { name: name.trim(), color: color === 'none' ? '' : color, icon: icon || 'folder', counts: counts.startsWith('Yes'), fields });
+      vscode.window.showInformationMessage(`Waiting On You: folder "${made.name}" added.`);
+    } catch (err) {
+      vscode.window.showErrorMessage(`Waiting On You: ${err.message}`);
+    }
+    refresh();
+  };
+
   const reg = (id, fn) => context.subscriptions.push(vscode.commands.registerCommand(id, fn));
+  reg('waitingOnYou.moveToFolder', (node) => moveNode(node));
+  reg('waitingOnYou.delay', (node) => moveNode(node, 'delayed'));
+  reg('waitingOnYou.archive', (node) => moveNode(node, 'archived'));
+  reg('waitingOnYou.restore', (node) => moveNode(node, m.INBOX, {}));
+  reg('waitingOnYou.addDependency', (node) => linkNode(node, 'depends'));
+  reg('waitingOnYou.addRelated', (node) => linkNode(node, 'related'));
+  reg('waitingOnYou.removeLink', (node) => unlinkNode(node));
+  reg('waitingOnYou.setDue', async (node) => {
+    if (!node || !node.it) return;
+    const due = await vscode.window.showInputBox({
+      prompt: `Due date for "${node.it.title}" (none to clear)`, value: node.it.due || '', placeHolder: 'YYYY-MM-DD, tomorrow, 3d, 2w, none',
+      validateInput: (text) => { if (!text.trim() || text.trim().toLowerCase() === 'none') return undefined; try { m.parseDate(text); return undefined; } catch (err) { return err.message; } },
+    });
+    if (due === undefined) return;
+    m.editItem(storeHome(), node.it.id, { due });
+    refresh();
+  });
+  reg('waitingOnYou.setPriority', async (node) => {
+    if (!node || !node.it) return;
+    const priority = await vscode.window.showQuickPick(m.PRIORITIES, { placeHolder: `Priority of "${node.it.title}" (now ${node.it.priority || 'normal'})` });
+    if (!priority) return;
+    m.editItem(storeHome(), node.it.id, { priority });
+    refresh();
+  });
+  reg('waitingOnYou.newFolder', () => newFolder());
+  reg('waitingOnYou.editFolders', async () => {
+    const file = path.join(storeHome(), 'config.json'); // made by the first folder or project
+    try { await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(file)); } catch { vscode.window.showInformationMessage('Waiting On You: no config.json yet. Add a folder first.'); }
+  });
   reg('waitingOnYou.refresh', () => refresh());
   reg('waitingOnYou.editStyle', () => vscode.commands.executeCommand('workbench.action.openSettings', '@ext:hazho.waiting-on-you style layout'));
   reg('waitingOnYou.refreshDocs', () => docs.fire());

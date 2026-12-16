@@ -1,4 +1,6 @@
-# Store format, version 1
+# Store format, version 1.1
+
+Version 1.1 adds folders, per-folder fields, links, due dates and priorities. Every addition is optional, so a version 1 store is a valid 1.1 store.
 
 Any tool can read and write the store. This page is the contract that `src/waiting_on_you.py` (CLI, hooks) and `vscode/model.js` (the VS Code extension) both follow. A new viewer (another editor, a menu bar app, a web page) needs only this page.
 
@@ -45,6 +47,26 @@ File names are the id with every character outside `A-Za-z0-9_.-` replaced by `_
 - `docs`: label to glob, relative to `root` (`*` one level, `**` any depth). Viewers list the newest files first.
 - `links`: the first rule whose `pattern` matches at the start of a ref turns it into a URL; `$1`..`$9` are the groups (a missing group is empty). A ref that is already a URL stays as it is.
 
+### Folders (`folders`, 1.1)
+
+```json
+"folders": [
+  { "id": "vendor", "name": "Waiting for vendor", "color": "purple", "icon": "package",
+    "description": "Parts on order", "counts": true,
+    "fields": [ { "key": "eta", "label": "ETA", "type": "date", "required": true },
+                { "key": "size", "type": "choice", "choices": ["s", "m", "l"] } ],
+    "depends_on": ["delayed"], "related_to": [] }
+]
+```
+
+- Three folders are built in and always exist: `delayed` (fields `delayed_to`, a required date, and `reason`; `until: "delayed_to"`), `done` (field `note`; `resolves: "done"`) and `archived` (field `reason`; `resolves: "archived"`). An entry with a built-in id may change its `name`, `color`, `icon`, `description`, `depends_on` and `related_to`, and add fields; its rules stay.
+- `color`: `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `gray`, or a VS Code theme colour id.
+- `fields[].type`: `text`, `date` (`YYYY-MM-DD`), `number` or `choice` (with `choices`). `required: true` means a need cannot enter the folder without it.
+- `counts` (default `true` for your folders, `false` for the built-in ones): whether its needs count as waiting on you.
+- `until` (a date field): the folder's needs leave the view until that date, then come back and count again, with nothing written.
+- `resolves` (built-in only): a need moved there is resolved with that status.
+- `depends_on`, `related_to`: other folder ids, for information.
+
 ## sessions/<id>.json
 
 | Field | Meaning |
@@ -90,11 +112,21 @@ File names are the id with every character outside `A-Za-z0-9_.-` replaced by `_
 | `status` | `open`, `done`, `dismissed` |
 | `note`, `resolved`, `resolved_by` | set when resolved |
 | `history` | list of `{ "at": time, "what": text }` |
+| `folder` | 1.1: the folder id; empty or missing means the inbox. A resolved need without it is in `done` (status `done`) or `archived` (status `archived` or `dismissed`) |
+| `fields` | 1.1: the values for each folder the need has been in: `{ "<folder id>": { "<field key>": value } }` |
+| `depends_on`, `related_to` | 1.1: lists of other needs' ids or keys |
+| `due` | 1.1: `YYYY-MM-DD`, or empty |
+| `priority` | 1.1: `urgent`, `high`, `normal` (default) or `low` |
+
+Moving a need (`waiting-on-you move`, or the extension): put the folder id in `folder`, store the field values under `fields[<folder id>]` (required fields must be set), append to `history`; a folder with `resolves` sets `status` and `resolved` and moves the file to `items/resolved/`; any other folder (or the inbox) sets `status` to `open` and moves the file to `items/open/`.
 
 ## The view (what waits on you)
 
+0. **Needs that wait now.** An open need waits on you when it is in no folder, in an unknown folder, in a folder whose `counts` is true, or in a folder with `until` whose date (in the need's `fields`) is today or earlier ("back"). Today is the viewer's local date. Other open needs stay out of the view and the count.
 1. **Effective state.** A session in `permission` reads as `working` when its transcript changed more than 5 seconds after `since` (the prompt was answered and no new event came).
 2. **Visible sessions.** A session shows when it has open items, or its effective state is `permission`, or it is `waiting` and `updated` is less than 12 hours old (a setting). Closed and old sessions show only with `--all`.
 3. **Orphan items.** An item whose `session` is empty or unknown shows in its project under a "no session" entry.
 4. **Count.** Open items plus sessions in `permission`. An idle (`waiting`) session shows but does not count.
-5. **Order.** Projects: higher count first, then name (case-insensitive). Sessions: `permission`, `waiting`, `working`, no session, `closed`; then more items first; then the newest `updated` first. Items: oldest `created` first.
+5. **Order.** Projects: higher count first, then name (case-insensitive). Sessions: `permission`, `waiting`, `working`, no session, `closed`; then more items first; then the newest `updated` first. Items: priority (`urgent`, `high`, `normal`, `low`), then oldest `created` first; ties keep the file-name order.
+6. **Marks (view only).** A need is *blocked* when an entry of `depends_on` names another open need (by id or key), and *overdue* when `due` is before today.
+7. **Folder counts.** For each folder: the open needs in it (and how many are back), and for a resolving folder the resolved needs in it.

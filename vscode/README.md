@@ -31,6 +31,7 @@ Status bar, every window:   (bell) 4 waiting
 - **A badge and "N waiting" in the status bar** of every window. A notice in the focused window for each new need or permission prompt.
 - **Click a session** to read its last message. **Open** it in Claude Code (Codex: its `codex resume` command is copied). **Reply** opens the session with "Re ..." typed in.
 - **Done, Dismiss, Undo** on each need. Nothing is deleted.
+- **Folders:** Delayed (comes back on its date), Done, Archived, and your own folders with a colour and fields. Priorities, due dates, and "depends on" and "related to" links between needs.
 - **Project docs**: the newest plans, reports or notes of each project.
 
 ## Private by design

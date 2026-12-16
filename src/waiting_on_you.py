@@ -34,10 +34,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 NAME = "Waiting On You"
 KINDS = ("decision", "approval", "answer", "action", "review")
@@ -49,6 +49,25 @@ KIND_HELP = {
     "review": "read a change or a document",
 }
 TOOLS = ("claude-code", "codex")
+PRIORITIES = ("urgent", "high", "normal", "low")
+PRIORITY_RANK = {p: i for i, p in enumerate(PRIORITIES)}
+FIELD_TYPES = ("text", "date", "number", "choice")
+INBOX = "inbox"
+# Built-in folders. "until": a date field; the need comes back (and counts again) on that date.
+# "resolves": the need is resolved (items/resolved/) with that status.
+BUILTIN_FOLDERS = (
+    {"id": "delayed", "name": "Delayed", "color": "yellow", "icon": "watch", "builtin": True, "counts": False,
+     "until": "delayed_to", "description": "Not now. It comes back on its date.",
+     "fields": [{"key": "delayed_to", "label": "Delayed to", "type": "date", "required": True},
+                {"key": "reason", "label": "Reason", "type": "text"}]},
+    {"id": "done", "name": "Done", "color": "green", "icon": "check", "builtin": True, "counts": False,
+     "resolves": "done", "description": "Finished.",
+     "fields": [{"key": "note", "label": "Note", "type": "text"}]},
+    {"id": "archived", "name": "Archived", "color": "gray", "icon": "archive", "builtin": True, "counts": False,
+     "resolves": "archived", "description": "Kept, out of sight.",
+     "fields": [{"key": "reason", "label": "Reason", "type": "text"}]},
+)
+RESOLVED_FOLDER = {"done": "done", "archived": "archived", "dismissed": "archived"}
 MAX_MESSAGE = 4000
 MAX_PROMPT = 1000
 MAX_TITLE = 200
@@ -431,10 +450,14 @@ def find_item(home: Path, ref: str, status: str = "open", project: str | None = 
 
 def add_item(home: Path, *, kind: str, title: str, detail: str = "", refs=(), key: str | None = None,
              session: str | None = None, project: str | None = None, by: str | None = None,
-             cwd: str | None = None) -> tuple[dict, bool]:
+             cwd: str | None = None, folder: str | None = None, values: dict | None = None,
+             depends_on=(), related_to=(), due: str | None = None, priority: str | None = None) -> tuple[dict, bool]:
     """Add a need, or update the open need with the same key. Returns (item, created)."""
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}")
+    if priority and priority not in PRIORITIES:
+        raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
+    due = parse_date(due) if due else None
     title = " ".join((title or "").split())[:MAX_TITLE]
     if not title:
         raise ValueError("title is empty")
@@ -454,8 +477,16 @@ def add_item(home: Path, *, kind: str, title: str, detail: str = "", refs=(), ke
             existing["refs"] = list(refs)
         if session:
             existing["session"] = session
+        if due:
+            existing["due"] = due
+        if priority:
+            existing["priority"] = priority
+        for name, extra in (("depends_on", depends_on), ("related_to", related_to)):
+            existing[name] = list(dict.fromkeys(list(existing.get(name) or []) + list(extra)))
         existing.setdefault("history", []).append({"at": now, "what": f"updated by {by or 'agent'}"})
         write_json(item_path(home, "open", existing["id"]), existing)
+        if folder:
+            existing = move_item(home, existing["id"], folder, values, by=by)
         return existing, False
     item = {
         "id": time.strftime("%Y%m%d", time.gmtime()) + "-" + secrets.token_hex(3),
@@ -471,9 +502,17 @@ def add_item(home: Path, *, kind: str, title: str, detail: str = "", refs=(), ke
         "by": by or "agent",
         "status": "open",
         "note": "",
+        "folder": "",
+        "fields": {},
+        "depends_on": list(dict.fromkeys(depends_on)),
+        "related_to": list(dict.fromkeys(related_to)),
+        "due": due or "",
+        "priority": priority or "normal",
         "history": [{"at": now, "what": f"added by {by or 'agent'}"}],
     }
     write_json(item_path(home, "open", item["id"]), item)
+    if folder:
+        item = move_item(home, item["id"], folder, values, by=by)
     return item, True
 
 
@@ -484,7 +523,8 @@ def resolve_item(home: Path, ref: str, status: str = "done", note: str = "", by:
     if not item:
         raise LookupError(f"no open item with id or key {ref!r}")
     now = utc_now()
-    item.update({"status": status, "note": note or "", "resolved": now, "updated": now, "resolved_by": by or "agent"})
+    item.update({"status": status, "note": note or "", "resolved": now, "updated": now, "resolved_by": by or "agent",
+                 "folder": RESOLVED_FOLDER.get(status, "archived")})
     item.setdefault("history", []).append({"at": now, "what": f"{status} by {by or 'agent'}" + (f": {note}" if note else "")})
     src = item_path(home, "open", item["id"])
     write_json(src, item)
@@ -499,7 +539,7 @@ def reopen_item(home: Path, ref: str, by: str | None = None) -> dict:
     if not item:
         raise LookupError(f"no resolved item with id or key {ref!r}")
     now = utc_now()
-    item.update({"status": "open", "updated": now})
+    item.update({"status": "open", "updated": now, "folder": ""})
     item.pop("resolved", None)
     item.setdefault("history", []).append({"at": now, "what": f"reopened by {by or 'agent'}"})
     src = item_path(home, "resolved", item["id"])
@@ -509,18 +549,334 @@ def reopen_item(home: Path, ref: str, by: str | None = None) -> dict:
     return item
 
 
+# ---------------------------------------------------------------- folders, fields, links
+
+def today_iso() -> str:
+    return date.today().isoformat()
+
+
+def parse_date(value, today: str | None = None) -> str:
+    """YYYY-MM-DD, 'today', 'tomorrow', '3d' or '2w' (days or weeks from today) to YYYY-MM-DD."""
+    v = str(value).strip().lower()
+    base = date.fromisoformat(today) if today else date.today()
+    if v == "today":
+        return base.isoformat()
+    if v == "tomorrow":
+        return (base + timedelta(days=1)).isoformat()
+    m = re.fullmatch(r"\+?(\d+)\s*([dw])", v)
+    if m:
+        return (base + timedelta(days=int(m.group(1)) * (7 if m.group(2) == "w" else 1))).isoformat()
+    try:
+        return date.fromisoformat(v).isoformat()
+    except ValueError:
+        raise ValueError(f"not a date: {value!r} (use YYYY-MM-DD, today, tomorrow, 3d or 2w)") from None
+
+
+def load_folders(cfg: dict) -> list:
+    """The built-in folders (their name, colour, icon and description can be changed; fields can be added),
+    then the user's own folders from config.json, in the order written."""
+    by_id = {f["id"]: json.loads(json.dumps(f)) for f in BUILTIN_FOLDERS}
+    order = [f["id"] for f in BUILTIN_FOLDERS]
+    for f in cfg.get("folders") or []:
+        if not isinstance(f, dict) or not f.get("id"):
+            continue
+        fid = str(f["id"])
+        base = by_id.get(fid)
+        if base and base.get("builtin"):
+            for k in ("name", "color", "icon", "description", "depends_on", "related_to"):
+                if k in f:
+                    base[k] = f[k]
+            known = {x["key"] for x in base["fields"]}
+            base["fields"] += [x for x in f.get("fields") or [] if isinstance(x, dict) and x.get("key") not in known]
+            continue
+        entry = {"name": fid, "color": "", "icon": "folder", "description": "", "counts": True, "fields": [],
+                 "depends_on": [], "related_to": []}
+        entry.update({k: v for k, v in f.items() if k != "resolves"})
+        entry["builtin"] = False
+        by_id[fid] = entry
+        if fid not in order:
+            order.append(fid)
+    return [by_id[i] for i in order]
+
+
+def find_folder(folders: list, ref: str | None) -> dict | None:
+    r = (ref or "").strip().lower()
+    return next((f for f in folders if f["id"].lower() == r or str(f.get("name", "")).lower() == r), None)
+
+
+def folder_of(item: dict) -> str:
+    """The folder a need is in; old resolved needs (before folders) map by their status."""
+    if item.get("folder"):
+        return item["folder"]
+    return RESOLVED_FOLDER.get(item.get("status") or "", "") if item.get("status") not in (None, "", "open") else ""
+
+
+def parse_field(field: dict, raw, today: str | None = None):
+    if raw is None or str(raw).strip() == "":
+        return ""
+    kind = field.get("type", "text")
+    if kind == "date":
+        return parse_date(raw, today)
+    if kind == "number":
+        try:
+            n = float(raw)
+        except ValueError:
+            raise ValueError(f"{field.get('label') or field['key']}: not a number: {raw!r}") from None
+        return int(n) if n.is_integer() else n
+    if kind == "choice":
+        choices = field.get("choices") or []
+        if str(raw) not in choices:
+            raise ValueError(f"{field.get('label') or field['key']}: one of {', '.join(choices)}")
+        return str(raw)
+    return str(raw)
+
+
+def apply_fields(folder: dict, current: dict | None, values: dict | None, today: str | None = None) -> dict:
+    """The folder's field values after an update; required fields must have a value."""
+    out = dict(current or {})
+    known = {f["key"]: f for f in folder.get("fields") or []}
+    for k, v in (values or {}).items():
+        out[k] = parse_field(known.get(k, {"key": k, "type": "text"}), v, today)
+    for f in folder.get("fields") or []:
+        if f.get("required") and out.get(f["key"]) in (None, ""):
+            raise ValueError(f"{folder['name']} needs {f.get('label') or f['key']}")
+    return out
+
+
+def find_any_item(home: Path, ref: str, project: str | None = None):
+    for status in ("open", "resolved"):
+        item = find_item(home, ref, status, project)
+        if item:
+            return item, status
+    raise LookupError(f"no item with id or key {ref!r}")
+
+
+def move_item(home: Path, ref: str, folder_ref: str | None, values: dict | None = None, by: str | None = None,
+              project: str | None = None, today: str | None = None) -> dict:
+    """Put a need in a folder ('inbox' takes it out of every folder). Done and Archived resolve it;
+    any other folder keeps it open. Its values for each folder are kept under fields[<folder id>]."""
+    item, where = find_any_item(home, ref, project)
+    folders = load_folders(load_config(home))
+    folder = None if (folder_ref or INBOX).strip().lower() == INBOX else find_folder(folders, folder_ref)
+    if folder_ref and folder_ref.strip().lower() != INBOX and folder is None:
+        raise LookupError(f"no folder {folder_ref!r} (see: waiting-on-you folder list)")
+    now = utc_now()
+    if folder:
+        stored = item.setdefault("fields", {})
+        stored[folder["id"]] = apply_fields(folder, stored.get(folder["id"]), values, today)
+    item["folder"] = folder["id"] if folder else ""
+    resolves = (folder or {}).get("resolves")
+    if resolves:
+        item.update({"status": resolves, "resolved": item.get("resolved") or now, "resolved_by": by or "agent"})
+        mine = item["fields"][folder["id"]]
+        if mine.get("note") or mine.get("reason"):
+            item["note"] = mine.get("note") or mine.get("reason")
+        target = "resolved"
+    else:
+        item["status"] = "open"
+        item.pop("resolved", None)
+        target = "open"
+    shown = ", ".join(f"{k}={v}" for k, v in (item["fields"].get(folder["id"], {}) if folder else {}).items() if v != "")
+    item["updated"] = now
+    item.setdefault("history", []).append(
+        {"at": now, "what": f"moved to {folder['name'] if folder else 'Inbox'} by {by or 'agent'}" + (f" ({shown})" if shown else "")})
+    src = item_path(home, where, item["id"])
+    write_json(src, item)
+    if where != target:
+        dst = item_path(home, target, item["id"])
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        replace_file(src, dst)
+    return item
+
+
+def link_item(home: Path, ref: str, depends_on=(), related_to=(), remove: bool = False, by: str | None = None,
+              project: str | None = None) -> dict:
+    """Add (or with remove=True take out) links from a need to other needs (by id or key)."""
+    item, where = find_any_item(home, ref, project)
+    for name, refs in (("depends_on", depends_on), ("related_to", related_to)):
+        current = list(item.get(name) or [])
+        for r in refs:
+            if remove:
+                current = [x for x in current if x != r]
+            elif r not in current and r not in (item["id"], item.get("key")):
+                current.append(r)
+        item[name] = current
+    now = utc_now()
+    item["updated"] = now
+    item.setdefault("history", []).append({"at": now, "what": f"links {'removed' if remove else 'set'} by {by or 'agent'}"})
+    write_json(item_path(home, where, item["id"]), item)
+    return item
+
+
+def edit_item(home: Path, ref: str, due: str | None = None, priority: str | None = None, title: str | None = None,
+              by: str | None = None, project: str | None = None) -> dict:
+    """Change a need's due date ('none' clears it), priority or title."""
+    item, where = find_any_item(home, ref, project)
+    if priority is not None:
+        if priority not in PRIORITIES:
+            raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
+        item["priority"] = priority
+    if due is not None:
+        item["due"] = "" if due.strip().lower() in ("", "none") else parse_date(due)
+    if title is not None:
+        cleaned = " ".join(title.split())[:MAX_TITLE]
+        if not cleaned:
+            raise ValueError("title is empty")
+        item["title"] = cleaned
+    now = utc_now()
+    item["updated"] = now
+    item.setdefault("history", []).append({"at": now, "what": f"edited by {by or 'agent'}"})
+    write_json(item_path(home, where, item["id"]), item)
+    return item
+
+
+def slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "folder"
+
+
+def parse_field_spec(spec: str) -> dict:
+    """KEY[:TYPE[:LABEL]][!]; TYPE is text, date, number or choice=a|b|c; '!' makes it required."""
+    s = spec.strip()
+    required = s.endswith("!")
+    parts = (s[:-1] if required else s).split(":", 2)
+    key = parts[0].strip()
+    kind = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "text"
+    label = parts[2].strip() if len(parts) > 2 and parts[2].strip() else key.replace("_", " ").capitalize()
+    choices = None
+    if kind.startswith("choice="):
+        choices = [c for c in kind[len("choice="):].split("|") if c]
+        kind = "choice"
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", key) or kind not in FIELD_TYPES or (kind == "choice" and not choices):
+        raise ValueError(f"bad field {spec!r}: use KEY[:TYPE[:LABEL]][!], TYPE text, date, number or choice=a|b")
+    field = {"key": key, "label": label, "type": kind}
+    if required:
+        field["required"] = True
+    if choices:
+        field["choices"] = choices
+    return field
+
+
+def save_folder(home: Path, folder_id: str, *, create: bool, name: str | None = None, color: str | None = None,
+                icon: str | None = None, description: str | None = None, counts: bool | None = None,
+                until: str | None = None, fields=(), depends_on=(), related_to=()) -> dict:
+    """Add a folder (create=True) or change one in config.json. Built-in folders keep their own rules."""
+    cfg = load_config(home)
+    entries = cfg.setdefault("folders", [])
+    builtin = folder_id in {f["id"] for f in BUILTIN_FOLDERS}
+    entry = next((f for f in entries if isinstance(f, dict) and f.get("id") == folder_id), None)
+    if create and (entry or builtin):
+        raise ValueError(f"folder {folder_id!r} exists")
+    if not create and entry is None and not builtin:
+        raise LookupError(f"no folder {folder_id!r}")
+    if entry is None:
+        entry = {"id": folder_id}
+        entries.append(entry)
+    for k, v in (("name", name), ("color", color), ("icon", icon), ("description", description)):
+        if v is not None:
+            entry[k] = v
+    if counts is not None and not builtin:
+        entry["counts"] = counts
+    if fields:
+        current = [f for f in entry.get("fields") or [] if f.get("key") not in {x["key"] for x in fields}]
+        entry["fields"] = current + list(fields)
+    if until is not None and not builtin:
+        merged = {f["key"]: f for f in load_folders({"folders": [entry]})[-1].get("fields") or []}
+        if until and merged.get(until, {}).get("type") != "date":
+            raise ValueError(f"--until must name a date field of the folder, not {until!r}")
+        entry["until"] = until
+    for k, refs in (("depends_on", depends_on), ("related_to", related_to)):
+        if refs:
+            entry[k] = list(dict.fromkeys(list(entry.get(k) or []) + list(refs)))
+    save_config(home, cfg)
+    return find_folder(load_folders(cfg), folder_id)
+
+
+def item_state(item: dict, folders_by_id: dict, today: str):
+    """(waits_now, back): whether an open need waits on you today, and whether it came back from a
+    folder with an 'until' date (for example Delayed) because that date has come."""
+    fid = item.get("folder") or ""
+    folder = folders_by_id.get(fid) if fid else None
+    if folder is None:
+        return True, False
+    until = folder.get("until")
+    if until:
+        when = ((item.get("fields") or {}).get(fid) or {}).get(until) or ""
+        return (True, True) if not when or when <= today else (False, False)
+    return bool(folder.get("counts", True)), False
+
+
+def folder_counts(home: Path, folders: list, open_items: list, today: str) -> list:
+    """Each folder with the number of needs in it (and, for an 'until' folder, how many came back)."""
+    counts = {f["id"]: [0, 0] for f in folders}
+    by_id = {f["id"]: f for f in folders}
+    for it in open_items:
+        fid = it.get("folder") or ""
+        if fid in counts:
+            counts[fid][0] += 1
+            if item_state(it, by_id, today)[1]:
+                counts[fid][1] += 1
+    for it in load_items(home, "resolved"):
+        fid = folder_of(it)
+        if fid in counts:
+            counts[fid][0] += 1
+    return [{"id": f["id"], "name": f.get("name", f["id"]), "color": f.get("color", ""), "icon": f.get("icon", "folder"),
+             "count": counts[f["id"]][0], "back": counts[f["id"]][1]} for f in folders]
+
+
+def folder_items(home: Path, folder_ref: str, today: str | None = None) -> tuple[dict, list]:
+    """A folder and the needs in it: an 'until' folder by that date, resolved folders newest first,
+    others by priority, then age."""
+    folders = load_folders(load_config(home))
+    folder = find_folder(folders, folder_ref)
+    if folder is None:
+        raise LookupError(f"no folder {folder_ref!r} (see: waiting-on-you folder list)")
+    if folder.get("resolves"):
+        items = [it for it in load_items(home, "resolved") if folder_of(it) == folder["id"]]
+        items.sort(key=lambda it: parse_iso(it.get("resolved") or it.get("updated")), reverse=True)
+        return folder, items
+    items = [it for it in load_items(home, "open") if (it.get("folder") or "") == folder["id"]]
+    until = folder.get("until")
+    if until:
+        items.sort(key=lambda it: (((it.get("fields") or {}).get(folder["id"]) or {}).get(until) or "", it.get("created", "")))
+    else:
+        items.sort(key=lambda it: (PRIORITY_RANK.get(it.get("priority") or "normal", 2), it.get("created", "")))
+    return folder, items
+
+
+def item_flags(item: dict, folders_by_id: dict, open_refs: dict, today: str) -> dict:
+    """View-only facts about a need: its folder, blocking needs, an overdue due date, a return from Delayed."""
+    deps = [open_refs[d]["id"] for d in item.get("depends_on") or [] if d in open_refs and open_refs[d]["id"] != item["id"]]
+    folder = folders_by_id.get(item.get("folder") or "")
+    return {"folder": folder["id"] if folder else "", "blocked_by": deps,
+            "overdue": bool(item.get("due")) and item["due"] < today,
+            "back": item_state(item, folders_by_id, today)[1]}
+
+
 # ---------------------------------------------------------------- the view model
 
 def build_view(home: Path, show_all: bool = False, project_filter: str | None = None,
-               idle_hours: float = IDLE_HOURS) -> dict:
+               idle_hours: float = IDLE_HOURS, today: str | None = None) -> dict:
     """Projects -> sessions -> open items, with the counts. Same rules as the VS Code extension.
 
     A session shows when it has open items, waits on a permission prompt, or ended a turn in the
-    last idle_hours. Only open items and permission prompts count as waiting on you.
+    last idle_hours. Only open items and permission prompts count as waiting on you; a need in a folder
+    that does not count (Delayed until its date, for example) stays out. Needs are ordered by priority.
     """
     cfg = load_config(home)
     sessions = load_sessions(home)
-    items = load_items(home, "open")
+    all_open = load_items(home, "open")
+    today = today or today_iso()
+    folders = load_folders(cfg)
+    folders_by_id = {f["id"]: f for f in folders}
+    open_refs = {}
+    for it in all_open:
+        open_refs[it["id"]] = it
+        if it.get("key"):
+            open_refs.setdefault(it["key"], it)
+    items = []
+    for it in all_open:
+        if item_state(it, folders_by_id, today)[0]:
+            items.append(dict(it, _flags=item_flags(it, folders_by_id, open_refs, today)))
     now = time.time()
     by_session: dict = {}
     for it in items:
@@ -542,7 +898,7 @@ def build_view(home: Path, show_all: bool = False, project_filter: str | None = 
         if not visible:
             continue
         entry = project_entry(s.get("project") or "?", s.get("root") or "")
-        entry["sessions"].append({"session": s, "state": state, "items": sorted(its, key=lambda i: i.get("created", ""))})
+        entry["sessions"].append({"session": s, "state": state, "items": sorted(its, key=item_order)})
         entry["count"] += len(its) + (1 if state == "permission" else 0)
     for it in by_session.get("", []):
         entry = project_entry(it.get("project") or "?")
@@ -552,6 +908,7 @@ def build_view(home: Path, show_all: bool = False, project_filter: str | None = 
                       "state": "none", "items": []}
             entry["sessions"].append(orphan)
         orphan["items"].append(it)
+        orphan["items"].sort(key=item_order)
         entry["count"] += 1
     order = {"permission": 0, "waiting": 1, "working": 2, "none": 3, "closed": 4}
     for entry in projects.values():
@@ -561,7 +918,12 @@ def build_view(home: Path, show_all: bool = False, project_filter: str | None = 
     if project_filter:
         plist = [p for p in plist if p["name"].lower() == project_filter.lower()]
     total = sum(p["count"] for p in plist)
-    return {"count": total, "projects": plist, "generated": utc_now(), "now": now}
+    return {"count": total, "projects": plist, "folders": folder_counts(home, folders, all_open, today),
+            "today": today, "generated": utc_now(), "now": now}
+
+
+def item_order(item: dict):
+    return (PRIORITY_RANK.get(item.get("priority") or "normal", 2), item.get("created", ""))
 
 
 def summarize(view: dict) -> dict:
@@ -570,7 +932,8 @@ def summarize(view: dict) -> dict:
         {"name": p["name"], "count": p["count"], "sessions": [
             {"id": e["session"].get("id", ""), "state": e["state"], "items": [i.get("id") for i in e["items"]]}
             for e in p["sessions"]]}
-        for p in view["projects"]]}
+        for p in view["projects"]],
+        "folders": {f["id"]: [f["count"], f["back"]] for f in view.get("folders", [])}}
 
 
 def session_heading(entry: dict, now: float) -> str:
@@ -600,8 +963,28 @@ def render_text(view: dict) -> str:
             for it in entry["items"]:
                 refs = f"  ({', '.join(it.get('refs') or [])})" if it.get("refs") else ""
                 lines.append(f"    [{it.get('kind')}] {it.get('title')}{refs}  <{it.get('key') or it.get('id')}, "
-                             f"{age_text(it.get('created'), view['now'])}>")
+                             f"{age_text(it.get('created'), view['now'])}>{item_marks(it, view)}")
+    shown = [f"{f['name']} {f['count']}" + (f" ({f['back']} back)" if f["back"] else "") for f in view.get("folders", []) if f["count"]]
+    if shown:
+        lines += ["", "Folders: " + ", ".join(shown)]
     return "\n".join(lines)
+
+
+def item_marks(item: dict, view: dict) -> str:
+    flags = item.get("_flags") or {}
+    names = {f["id"]: f["name"] for f in view.get("folders", [])}
+    marks = []
+    if flags.get("back"):
+        marks.append(f"back from {names.get(item.get('folder'), item.get('folder'))}")
+    elif flags.get("folder"):
+        marks.append(names.get(flags["folder"], flags["folder"]))
+    if item.get("priority") and item["priority"] != "normal":
+        marks.append(item["priority"])
+    if item.get("due"):
+        marks.append(f"due {item['due']}" + (" OVERDUE" if flags.get("overdue") else ""))
+    if flags.get("blocked_by"):
+        marks.append("blocked by " + ", ".join(flags["blocked_by"]))
+    return ("  · " + " · ".join(marks)) if marks else ""
 
 
 def render_markdown(view: dict, cfg: dict) -> str:
@@ -796,10 +1179,22 @@ def read_detail(value: str | None) -> str:
     return value
 
 
+def parse_sets(pairs) -> dict:
+    out = {}
+    for pair in pairs or []:
+        key, sep, value = pair.partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"--set needs KEY=VALUE, not {pair!r}")
+        out[key.strip()] = value
+    return out
+
+
 def cmd_add(args, home: Path) -> int:
     item, created = add_item(home, kind=args.kind, title=args.title, detail=read_detail(args.detail),
                              refs=args.ref or [], key=args.key, session=args.session, project=args.project,
-                             by=args.by)
+                             by=args.by, folder=args.folder, values=parse_sets(args.set),
+                             depends_on=args.depends_on or [], related_to=args.related_to or [],
+                             due=args.due, priority=args.priority)
     print(f"{'added' if created else 'updated'} {item['id']}" + (f" (key {item['key']})" if item.get("key") else "")
           + f" in {item['project']}" + (f", session {item['session'][:8]}" if item.get("session") else ", no session"))
     return 0
@@ -818,7 +1213,80 @@ def cmd_reopen(args, home: Path) -> int:
     return 0
 
 
+def cmd_move(args, home: Path) -> int:
+    values = parse_sets(args.set)
+    if getattr(args, "to", None):
+        values["delayed_to"] = args.to
+    if getattr(args, "reason", None):
+        values["reason"] = args.reason
+    for ref in args.ref:
+        item = move_item(home, ref, args.folder, values, by=args.by, project=args.project)
+        print(f"{item['id']} -> {item.get('folder') or 'inbox'}: {item['title']}")
+    return 0
+
+
+def cmd_link(args, home: Path) -> int:
+    item = link_item(home, args.ref, depends_on=args.depends_on or [], related_to=args.related_to or [],
+                     remove=args.remove, by=args.by, project=args.project)
+    print(f"{item['id']}: depends on [{', '.join(item.get('depends_on') or [])}], "
+          f"related to [{', '.join(item.get('related_to') or [])}]")
+    return 0
+
+
+def cmd_edit(args, home: Path) -> int:
+    item = edit_item(home, args.ref, due=args.due, priority=args.priority, title=args.title, by=args.by,
+                     project=args.project)
+    print(f"{item['id']}: {item['title']} (priority {item.get('priority') or 'normal'}"
+          + (f", due {item['due']}" if item.get("due") else "") + ")")
+    return 0
+
+
+def cmd_folder(args, home: Path) -> int:
+    if args.action == "list":
+        view = build_view(home)
+        counts = {f["id"]: f for f in view["folders"]}
+        for f in load_folders(load_config(home)):
+            c = counts.get(f["id"], {})
+            rules = "resolves" if f.get("resolves") else (f"until {f['until']}" if f.get("until") else
+                                                         ("counts" if f.get("counts", True) else "does not count"))
+            fields = ", ".join(x["key"] + ("!" if x.get("required") else "") for x in f.get("fields") or [])
+            links = "".join(f"; {k.replace('_', ' ')} {', '.join(f[k])}" for k in ("depends_on", "related_to") if f.get(k))
+            print(f"{f['id']}: {f.get('name')}  [{f.get('color') or 'no colour'}, {f.get('icon')}, {rules}]  "
+                  f"{c.get('count', 0)} needs" + (f" ({c['back']} back)" if c.get("back") else "")
+                  + (f"  fields: {fields}" if fields else "") + links)
+        return 0
+    if not args.name:
+        raise ValueError(f"folder {args.action} needs a NAME (or an id for edit)")
+    fields = [parse_field_spec(s) for s in args.field or []]
+    if args.action == "add":
+        fid = args.id or slug(args.name)
+        name = args.name
+    else:
+        folder = find_folder(load_folders(load_config(home)), args.name)
+        if folder is None:
+            raise LookupError(f"no folder {args.name!r}")
+        fid, name = folder["id"], args.rename
+    folder = save_folder(home, fid, create=args.action == "add", name=name, color=args.color, icon=args.icon,
+                         description=args.description, counts=args.counts, until=args.until, fields=fields,
+                         depends_on=args.depends_on or [], related_to=args.related_to or [])
+    print(f"folder {folder['id']}: {folder['name']}")
+    return 0
+
+
+def print_folder(home: Path, ref: str) -> int:
+    folder, items = folder_items(home, ref)
+    print(f"{folder['name']}: {len(items)}" + (f"  ({folder['description']})" if folder.get("description") else ""))
+    for it in items:
+        values = ((it.get("fields") or {}).get(folder["id"]) or {})
+        shown = ", ".join(f"{k}={v}" for k, v in values.items() if v != "")
+        print(f"  [{it.get('kind')}] {it.get('title')}  <{it.get('key') or it.get('id')}>  {it.get('project')}"
+              + (f"  · {shown}" if shown else ""))
+    return 0
+
+
 def cmd_list(args, home: Path) -> int:
+    if args.folder:
+        return print_folder(home, args.folder)
     view = build_view(home, show_all=args.all, project_filter=args.project)
     if args.json:
         view = dict(view)
@@ -1001,6 +1469,12 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--session", help="session id (default: $WAITING_ON_YOU_SESSION, else a guess from the folder)")
     a.add_argument("--project", help="project name (default: the session's, else from the folder)")
     a.add_argument("--by", help="who adds it (default: agent)")
+    a.add_argument("--folder", help="put it in this folder at once (id or name)")
+    a.add_argument("--set", action="append", metavar="KEY=VALUE", help="a field of that folder; repeatable")
+    a.add_argument("--depends-on", action="append", metavar="ID|KEY", help="a need this one waits for; repeatable")
+    a.add_argument("--related-to", action="append", metavar="ID|KEY", help="a related need; repeatable")
+    a.add_argument("--due", help="due date: YYYY-MM-DD, today, tomorrow, 3d, 2w")
+    a.add_argument("--priority", choices=PRIORITIES)
 
     for name, helptext in (("done", "mark needs done (moved to resolved/)"),
                            ("dismiss", "mark needs dismissed: no longer needed (moved to resolved/)")):
@@ -1014,7 +1488,61 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("ref", help="item id or key")
     r.add_argument("--by")
 
+    mv = sub.add_parser("move", help="put needs in a folder ('inbox' takes them out); Done and Archived resolve them")
+    mv.add_argument("ref", nargs="+", help="item id or key")
+    mv.add_argument("folder", help="folder id or name, or inbox")
+    mv.add_argument("--set", action="append", metavar="KEY=VALUE", help="a field of that folder; repeatable")
+    mv.add_argument("--project")
+    mv.add_argument("--by")
+
+    dl = sub.add_parser("delay", help="move needs to Delayed until a date; they come back by themselves")
+    dl.add_argument("ref", nargs="+")
+    dl.add_argument("--to", required=True, help="YYYY-MM-DD, tomorrow, 3d, 2w")
+    dl.add_argument("--reason")
+    dl.add_argument("--project")
+    dl.add_argument("--by")
+
+    ar = sub.add_parser("archive", help="move needs to Archived (kept, out of sight)")
+    ar.add_argument("ref", nargs="+")
+    ar.add_argument("--reason")
+    ar.add_argument("--project")
+    ar.add_argument("--by")
+
+    ln = sub.add_parser("link", help="link a need to others: --depends-on (it waits for them) or --related-to")
+    ln.add_argument("ref")
+    ln.add_argument("--depends-on", action="append", metavar="ID|KEY")
+    ln.add_argument("--related-to", action="append", metavar="ID|KEY")
+    ln.add_argument("--remove", action="store_true", help="take these links out")
+    ln.add_argument("--project")
+    ln.add_argument("--by")
+
+    ed = sub.add_parser("edit", help="change a need's due date, priority or title")
+    ed.add_argument("ref")
+    ed.add_argument("--due", help="YYYY-MM-DD, tomorrow, 3d, 2w, or none")
+    ed.add_argument("--priority", choices=PRIORITIES)
+    ed.add_argument("--title")
+    ed.add_argument("--project")
+    ed.add_argument("--by")
+
+    fo = sub.add_parser("folder", help="list, add or edit folders")
+    fo.add_argument("action", choices=("list", "add", "edit"))
+    fo.add_argument("name", nargs="?", help="add: the new folder's name; edit: its id or name")
+    fo.add_argument("--id", help="add: the folder id (default: from the name)")
+    fo.add_argument("--rename", help="edit: a new name")
+    fo.add_argument("--color", help="red, orange, yellow, green, blue, purple, gray, or a VS Code theme colour id")
+    fo.add_argument("--icon", help="a codicon name, e.g. folder, rocket, beaker")
+    fo.add_argument("--description")
+    fo.add_argument("--field", action="append", metavar="KEY[:TYPE[:LABEL]][!]",
+                    help="a field; TYPE text, date, number or choice=a|b; ! = required; repeatable")
+    fo.add_argument("--no-count", dest="counts", action="store_false", default=None,
+                    help="its needs do not count as waiting on you")
+    fo.add_argument("--count", dest="counts", action="store_true", help="its needs count (default)")
+    fo.add_argument("--until", help="a date field: its needs come back on that date")
+    fo.add_argument("--depends-on", action="append", metavar="FOLDER")
+    fo.add_argument("--related-to", action="append", metavar="FOLDER")
+
     li = sub.add_parser("list", help="the tree: projects, sessions, needs")
+    li.add_argument("--folder", help="list one folder instead (id or name)")
     li.add_argument("--all", action="store_true", help="also closed and old sessions")
     li.add_argument("--project")
     li.add_argument("--json", action="store_true")
@@ -1068,7 +1596,9 @@ def main(argv=None) -> int:
     commands = {
         "add": cmd_add, "reopen": cmd_reopen, "list": cmd_list, "watch": cmd_watch, "count": cmd_count,
         "open": cmd_open, "md": cmd_md, "label": cmd_label, "project": cmd_project, "setup": cmd_setup,
-        "doctor": cmd_doctor,
+        "doctor": cmd_doctor, "move": cmd_move, "link": cmd_link, "edit": cmd_edit, "folder": cmd_folder,
+        "delay": lambda a, h: cmd_move(argparse.Namespace(**vars(a), folder="delayed", set=None), h),
+        "archive": lambda a, h: cmd_move(argparse.Namespace(**vars(a), folder="archived", set=None, to=None), h),
     }
     try:
         if args.cmd in ("done", "dismiss"):

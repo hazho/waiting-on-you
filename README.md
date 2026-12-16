@@ -92,6 +92,11 @@ The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` know
 | `count` | the number waiting on you (for a prompt or a status bar) |
 | `add --kind K --title T [--key] [--ref] [--detail]` | add a need, or update the open one with the same key |
 | `done KEY [--note]` / `dismiss KEY` / `reopen KEY` | resolve a need, or bring it back |
+| `delay KEY --to DATE [--reason]` | put a need away until a date (`2026-12-20`, `tomorrow`, `3d`, `2w`); it comes back by itself |
+| `archive KEY [--reason]` / `move KEY FOLDER [--set K=V]` | put a need in a folder (`inbox` takes it out) |
+| `folder list` / `folder add NAME [--color] [--icon] [--field K:TYPE[:LABEL][!]] [--no-count]` / `folder edit` | your folders |
+| `list --folder NAME` | the needs in one folder |
+| `link KEY --depends-on OTHER --related-to OTHER [--remove]` / `edit KEY [--due] [--priority]` | links, due date, priority |
 | `open SESSION [--print]` | resume a session in its folder (`claude --resume` / `codex resume`); a unique start of the id is enough |
 | `label TEXT` | name the current session |
 | `md [--out FILE]` | write the tree as Markdown (`~/.waiting-on-you/INBOX.md`) |
@@ -100,6 +105,28 @@ The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` know
 | `doctor` | check the store, the hook script and each tool's hooks |
 
 In VS Code: click a session to read its last message; the open icon opens it in Claude Code; **Reply** opens it with "Re ..." typed in; **Done**, **Dismiss** and **Undo** on each need. Codex sessions get their `codex resume` command copied.
+
+## Folders
+
+Sort needs into folders. Three are built in:
+
+| Folder | Fields | What it does |
+|---|---|---|
+| **Delayed** | Delayed to (date, required), Reason | The need leaves the list and the count, and comes back by itself on its date |
+| **Done** | Note | The need is resolved |
+| **Archived** | Reason | The need is kept, out of sight |
+
+Add your own with a name, a colour, an icon and the fields you need (text, date, number or a choice):
+
+```sh
+waiting-on-you folder add "Waiting for vendor" --color purple --icon package --field "eta:date:ETA!" --field "size:choice=s|m|l"
+waiting-on-you move pick-vendor "Waiting for vendor" --set eta=2026-12-20
+waiting-on-you delay release-notes --to 3d --reason "after the freeze"
+```
+
+A need in your own folder still counts as waiting, unless the folder was made with `--no-count`. Every need can also have a **priority** (urgent, high, normal, low; the list is ordered by it), a **due** date (shown red when overdue), and links to other needs: **depends on** (it shows as blocked while the other is open) and **related to**. Agents can set all of these with `add --folder --set --priority --due --depends-on --related-to`.
+
+In VS Code, the **Folders** view lists each folder with its needs; right-click a need to move, delay, archive, restore, link, set its due date or priority.
 
 ## Appearance (VS Code)
 
