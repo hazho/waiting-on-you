@@ -261,8 +261,9 @@ function itemOrder(a, b) {
   return ca < cb ? -1 : ca > cb ? 1 : 0;
 }
 
-function folderCounts(home, folders, openItems, today) {
-  const counts = new Map(folders.map((f) => [f.id, [0, 0]]));
+// Each folder with the number of needs in it, how many came back (an "until" folder), and its sessions.
+function folderCounts(home, folders, openItems, today, sessionFolders) {
+  const counts = new Map(folders.map((f) => [f.id, [0, 0, 0]]));
   const byId = new Map(folders.map((f) => [f.id, f]));
   for (const it of openItems) {
     const c = counts.get(folderOf(it));
@@ -274,8 +275,13 @@ function folderCounts(home, folders, openItems, today) {
     const c = counts.get(folderOf(it));
     if (c) c[0] += 1;
   }
+  for (const r of (sessionFolders || new Map()).values()) {
+    const c = counts.get(r.folder || '');
+    if (c) c[2] += 1;
+  }
   return folders.map((f) => ({
-    id: f.id, name: f.name || f.id, color: f.color || '', icon: f.icon || 'folder', count: counts.get(f.id)[0], back: counts.get(f.id)[1],
+    id: f.id, name: f.name || f.id, color: f.color || '', icon: f.icon || 'folder',
+    count: counts.get(f.id)[0], back: counts.get(f.id)[1], sessions: counts.get(f.id)[2],
   }));
 }
 
@@ -370,10 +376,15 @@ function linkItem(home, id, dependsOn = [], relatedTo = [], remove = false, by =
   return writeItem(home, found, it, found.status);
 }
 
+// Changes a need's priority, due date ('none' clears it), note, or its link lists (replaced as given).
 function editItem(home, id, changes, by = 'you') {
   const found = findItemFile(home, id);
   if (!found) return null;
   const it = found.item;
+  if (changes.note !== undefined) it.note = String(changes.note);
+  for (const k of ['depends_on', 'related_to']) {
+    if (changes[k] !== undefined) it[k] = [...new Set((changes[k] || []).map(String).filter((x) => x && x !== it.id && x !== it.key))];
+  }
   if (changes.priority !== undefined) {
     if (!PRIORITIES.includes(changes.priority)) throw new Error(`priority must be one of ${PRIORITIES.join(', ')}`);
     it.priority = changes.priority;
@@ -387,6 +398,80 @@ function editItem(home, id, changes, by = 'you') {
   if (!Array.isArray(it.history)) it.history = [];
   it.history.push({ at: now, what: `edited by ${by}` });
   return writeItem(home, found, it, found.status);
+}
+
+// ------------------------------------------------------------------ session folders (same rules as waiting_on_you.py)
+
+function sessionFolderFile(home, sid) { return path.join(home, 'session-folders', `${safeName(sid)}.json`); }
+
+// session id -> its folder record ({ session, folder, fields, note, history }); hooks never write these.
+function loadSessionFolders(home) {
+  const out = new Map();
+  for (const r of readDir(path.join(home, 'session-folders'))) if (typeof r.session === 'string' && r.session) out.set(r.session, r);
+  return out;
+}
+
+// [shows, back] for an idle session: in Done or Archived, in a folder that does not count, or in Delayed
+// before its date, it stays out of the list; it is back when the date has come.
+function sessionFolderState(record, foldersById, today) {
+  const fid = (record && record.folder) || '';
+  const folder = fid ? foldersById.get(fid) : null;
+  if (!folder) return [true, false];
+  if (folder.resolves) return [false, false];
+  if (folder.until) {
+    const when = ((record.fields || {})[fid] || {})[folder.until] || '';
+    return !when || when <= today ? [true, true] : [false, false];
+  }
+  return [folder.counts !== false, false];
+}
+
+// The sessions recorded in a folder, newest first.
+function folderSessions(home, folderId) {
+  return [...loadSessionFolders(home).values()].filter((r) => r.folder === folderId)
+    .sort((a, b) => parseIso(b.updated) - parseIso(a.updated));
+}
+
+// Puts a whole session in a folder: every open need of it moves there with the same values (and the note,
+// priority and due date when given), and the session is recorded in session-folders/. "inbox" takes it out.
+// Everything is checked before anything is written.
+function moveSessionToFolder(home, sessionId, folderRef, values, { note, priority, due, by = 'you', today } = {}) {
+  const s = readJson(path.join(home, 'sessions', `${safeName(sessionId)}.json`));
+  if (!s || !s.id) throw new Error(`no session "${sessionId}"`);
+  const sid = s.id;
+  const folders = loadFolders(readJson(path.join(home, 'config.json')) || {});
+  const toInbox = !folderRef || String(folderRef).trim().toLowerCase() === INBOX;
+  const folder = toInbox ? null : findFolder(folders, folderRef);
+  if (!toInbox && !folder) throw new Error(`no folder "${folderRef}"`);
+  if (priority && !PRIORITIES.includes(priority)) throw new Error(`priority must be one of ${PRIORITIES.join(', ')}`);
+  let dueValue;
+  if (due !== undefined && due !== null) {
+    const d = String(due).trim().toLowerCase();
+    dueValue = d === '' || d === 'none' ? 'none' : parseDate(due, today);
+  }
+  const file = sessionFolderFile(home, sid);
+  let record = readJson(file);
+  if (!record || typeof record !== 'object' || Array.isArray(record)) record = { session: sid, folder: '', fields: {}, note: '', history: [] };
+  if (!record.fields || typeof record.fields !== 'object' || Array.isArray(record.fields)) record.fields = {};
+  let shared = null;
+  if (folder) shared = record.fields[folder.id] = applyFields(folder, record.fields[folder.id], values, today);
+  const changes = {};
+  if (note !== undefined && note !== null) changes.note = String(note);
+  if (priority) changes.priority = priority;
+  if (dueValue !== undefined) changes.due = dueValue;
+  const moved = [];
+  for (const it of readDir(path.join(home, 'items', 'open'))) {
+    if (it.session !== sid) continue;
+    moveToFolder(home, it.id, folder ? folder.id : INBOX, shared, by, today);
+    if (Object.keys(changes).length) editItem(home, it.id, changes, by);
+    moved.push(it.id);
+  }
+  const now = isoNow();
+  Object.assign(record, { session: sid, folder: folder ? folder.id : '', updated: now });
+  if (changes.note !== undefined) record.note = changes.note;
+  if (!Array.isArray(record.history)) record.history = [];
+  record.history.push({ at: now, what: `moved to ${folder ? folder.name : 'Inbox'} by ${by} (${moved.length} needs)` });
+  writeJsonAtomic(file, record);
+  return { record, moved };
 }
 
 function slug(text) { return String(text).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'folder'; }
@@ -489,13 +574,16 @@ function buildView(home, { idleHours = 12, now = Date.now(), today = todayIso() 
     }
     return projects.get(name);
   };
+  const sessionFolders = loadSessionFolders(home);
   for (const [sid, s] of sessions) {
     const state = effectiveState(s);
     const its = (bySession.get(sid) || []).sort(itemOrder);
     const recent = now - parseIso(s.updated) < idleMs;
-    if (!(its.length || state === 'permission' || (state === 'waiting' && recent))) continue;
+    const [shows, back] = sessionFolderState(sessionFolders.get(sid), foldersById, today);
+    if (!(its.length || state === 'permission' || back || (state === 'waiting' && recent && shows))) continue;
     const e = entryFor(s.project || '?', s.root);
-    e.sessions.push({ session: s, state, items: its });
+    const record = sessionFolders.get(sid) || {};
+    e.sessions.push({ session: s, state, items: its, folder: foldersById.has(record.folder) ? record.folder : '', back });
     e.count += its.length + (state === 'permission' ? 1 : 0);
   }
   for (const it of bySession.get('') || []) {
@@ -518,7 +606,7 @@ function buildView(home, { idleHours = 12, now = Date.now(), today = todayIso() 
   const list = [...projects.values()].sort((a, b) => b.count - a.count || lowerCompare(a.name, b.name));
   return {
     count: list.reduce((n, p) => n + p.count, 0), projects: list, confs, known: sessions.size + allOpen.length,
-    folders: folderCounts(home, folders, allOpen, today), folderDefs: folders, today,
+    folders: folderCounts(home, folders, allOpen, today, sessionFolders), folderDefs: folders, today,
   };
 }
 
@@ -529,9 +617,11 @@ function summarize(view) {
       name: p.name,
       count: p.count,
       reminders: (p.reminders || []).map((r) => r.id),
-      sessions: p.sessions.map((e) => ({ id: e.session.id || '', state: e.state, items: e.items.map((i) => i.id) })),
+      sessions: p.sessions.map((e) => ({
+        id: e.session.id || '', state: e.state, items: e.items.map((i) => i.id), folder: e.folder || '', back: Boolean(e.back),
+      })),
     })),
-    folders: Object.fromEntries((view.folders || []).map((f) => [f.id, [f.count, f.back]])),
+    folders: Object.fromEntries((view.folders || []).map((f) => [f.id, [f.count, f.back, f.sessions || 0]])),
   };
 }
 
@@ -684,4 +774,5 @@ module.exports = {
   reopenItem, installCore, versionOf, colorId, fillTemplate, badgeText, docsReminders, setProjectDocs, setDocsReminder,
   PRIORITIES, BUILTIN_FOLDERS, INBOX, todayIso, parseDate, loadFolders, findFolder, folderOf, parseField, applyFields,
   itemState, itemFlags, itemOrder, folderCounts, folderItems, moveToFolder, linkItem, editItem, parseFieldSpec, addFolder, slug,
+  loadSessionFolders, sessionFolderState, folderSessions, moveSessionToFolder,
 };

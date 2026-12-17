@@ -111,7 +111,7 @@ test('move to folders, delay, resolve and back', () => {
   m.moveToFolder(home, 'a', 'Delayed', { delayed_to: '2999-01-01', reason: 'later' });
   let view = m.buildView(home);
   assert.deepStrictEqual(view.projects[0].sessions[0].items.map((i) => i.id), ['bb']);
-  assert.deepStrictEqual(view.folders.find((f) => f.id === 'delayed'), { id: 'delayed', name: 'Delayed', color: 'yellow', icon: 'watch', count: 1, back: 0 });
+  assert.deepStrictEqual(view.folders.find((f) => f.id === 'delayed'), { id: 'delayed', name: 'Delayed', color: 'yellow', icon: 'watch', count: 1, back: 0, sessions: 0 });
   view = m.buildView(home, { today: '3000-01-01' });
   const items = view.projects[0].sessions[0].items;
   assert.deepStrictEqual(items.map((i) => i.id), ['bb', 'a']);
@@ -157,6 +157,41 @@ test('review fixes: config is never overwritten, folders, numbers, dates', () =>
   assert.throws(() => m.parseDate('20261216'));
   assert.throws(() => m.parseDate('99999999w'), /too far/);
   assert.throws(() => m.applyFields(m.BUILTIN_FOLDERS[0], { delayed_to: null }, {}), /needs/);
+});
+
+test('a whole session in a folder; note and links on a need', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-'));
+  const now = m.isoNow();
+  const put = (rel, obj) => { fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true }); fs.writeFileSync(path.join(home, rel), JSON.stringify(obj)); };
+  put('sessions/s1.json', { id: 's1', project: 'P', root: '/p', cwd: '/p', label: 'main', state: 'waiting', since: now, updated: now });
+  put('sessions/s2.json', { id: 's2', project: 'P', root: '/p', cwd: '/p', label: 'wt', state: 'waiting', since: now, updated: '2020-01-01T00:00:00Z' });
+  for (const id of ['a', 'b']) put(`items/open/${id}.json`, { id, title: id, kind: 'action', status: 'open', session: 's1', project: 'P', created: now, history: [] });
+  // everything is checked before anything is written
+  assert.throws(() => m.moveSessionToFolder(home, 's1', 'delayed', {}), /Delayed needs Delayed to/);
+  assert.throws(() => m.moveSessionToFolder(home, 's1', 'archived', {}, { due: 'someday' }), /not a date/);
+  assert.throws(() => m.moveSessionToFolder(home, 's1', 'nowhere', {}), /no folder/);
+  assert.throws(() => m.moveSessionToFolder(home, 'nobody', 'delayed', {}), /no session/);
+  assert.strictEqual(m.loadSessionFolders(home).size, 0);
+  assert.strictEqual(m.readJson(path.join(home, 'items', 'open', 'a.json')).folder, undefined);
+  const { record, moved } = m.moveSessionToFolder(home, 's1', 'Delayed', { delayed_to: '2999-01-01' }, { note: 'later', priority: 'high', due: '2999-02-01' });
+  assert.deepStrictEqual([record.folder, record.note, moved.sort()], ['delayed', 'later', ['a', 'b']]);
+  const a = m.readJson(path.join(home, 'items', 'open', 'a.json'));
+  assert.deepStrictEqual([a.folder, a.fields.delayed.delayed_to, a.note, a.priority, a.due], ['delayed', '2999-01-01', 'later', 'high', '2999-02-01']);
+  let view = m.buildView(home);
+  assert.deepStrictEqual(view.projects, [], 'idle and delayed: out of the list');
+  assert.deepStrictEqual(m.summarize(view).folders.delayed, [2, 0, 1]);
+  // an idle session that comes back from Delayed shows, however long it has been idle; it does not count
+  m.moveSessionToFolder(home, 's2', 'delayed', { delayed_to: '2000-01-01' });
+  view = m.buildView(home);
+  const s2 = view.projects[0].sessions.find((e) => e.session.id === 's2');
+  assert.deepStrictEqual([s2.folder, s2.back, view.count], ['delayed', true, 0]);
+  assert.deepStrictEqual(m.folderSessions(home, 'delayed').map((r) => r.session).sort(), ['s1', 's2']);
+  m.moveSessionToFolder(home, 's1', 'inbox', {});
+  assert.strictEqual(m.readJson(path.join(home, 'items', 'open', 'a.json')).folder, '');
+  assert.strictEqual(m.loadSessionFolders(home).get('s1').folder, '');
+  m.editItem(home, 'a', { note: 'n', depends_on: ['b', 'a', 'b'], related_to: [] });
+  const edited = m.readJson(path.join(home, 'items', 'open', 'a.json'));
+  assert.deepStrictEqual([edited.note, edited.depends_on, edited.related_to], ['n', ['b'], []]);
 });
 
 test('project docs reminder', () => {

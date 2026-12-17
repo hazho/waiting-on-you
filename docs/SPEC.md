@@ -1,6 +1,6 @@
-# Store format, version 1.1
+# Store format, version 1.2
 
-Version 1.1 adds folders, per-folder fields, links, due dates and priorities. Every addition is optional, so a version 1 store is a valid 1.1 store.
+Version 1.2 adds session folders: a whole session can be put in a folder (`session-folders/`). Version 1.1 added folders, per-folder fields, links, due dates and priorities. Every addition is optional, so a version 1 or 1.1 store is a valid 1.2 store.
 
 Any tool can read and write the store. This page is the contract that `src/waiting_on_you.py` (CLI, hooks) and `vscode/model.js` (the VS Code extension) both follow. A new viewer (another editor, a menu bar app, a web page) needs only this page.
 
@@ -13,6 +13,7 @@ config.json               projects (optional)
 sessions/<id>.json        one per agent session
 items/open/<id>.json      one per open need
 items/resolved/<id>.json  resolved needs (moved here, never deleted)
+session-folders/<id>.json 1.2: the folder a whole session is in (hooks never write it)
 bin/waiting_on_you.py     the copy of the core that the hooks run
 INBOX.md                  written by `waiting-on-you md` (a view, not data)
 hook-errors.log           one line per hook error
@@ -123,14 +124,28 @@ File names are the id with every character outside `A-Za-z0-9_.-` replaced by `_
 
 Moving a need (`waiting-on-you move`, or the extension): put the folder id in `folder`, store the field values under `fields[<folder id>]` (required fields must be set), append to `history`; a folder with `resolves` sets `status` and `resolved` and moves the file to `items/resolved/`; any other folder (or the inbox) sets `status` to `open` and moves the file to `items/open/`.
 
+## session-folders/<id>.json (1.2)
+
+The folder a whole session is in. Only `waiting-on-you move-session` and the extension write it; hooks never do. The file name is the session id (same rule as for other files).
+
+| Field | Meaning |
+|---|---|
+| `session` | the session id (a record without one is skipped) |
+| `folder` | the folder id; empty means no folder (the session was taken out again) |
+| `fields` | the values for each folder the session has been in, as for a need |
+| `note` | optional text |
+| `updated`, `history` | when it last moved, and a list of `{ "at": time, "what": text }` |
+
+Moving a session: check everything first (the folder exists, its required fields are set, the priority and the due date are valid), and write nothing when a check fails. Then move every open need of the session to the folder with the session's values for that folder (a need is moved as above, so Done and Archived resolve it), apply the note, priority and due date given to each of them, and write the record. Moving to the inbox moves its open needs to the inbox and empties `folder`. A need added to the session later arrives in the inbox, as any new need does.
+
 ## The view (what waits on you)
 
 0. **Needs that wait now.** An open need waits on you when it is in no folder, in an unknown folder, in a folder whose `counts` is true, or in a folder with `until` whose date (in the need's `fields`) is today or earlier ("back"). Today is the viewer's local date. Other open needs stay out of the view and the count.
 1. **Effective state.** A session in `permission` reads as `working` when its transcript changed more than 5 seconds after `since` (the prompt was answered and no new event came).
-2. **Visible sessions.** A session shows when it has open items, or its effective state is `permission`, or it is `waiting` and `updated` is less than 12 hours old (a setting). Closed and old sessions show only with `--all`.
+2. **Visible sessions.** A session shows when it has open items, or its effective state is `permission`, or it is `waiting` and `updated` is less than 12 hours old (a setting). Closed and old sessions show only with `--all`. 1.2: a session in a folder (its record's `folder` names a known folder) that is `waiting` and recent shows only when that folder has no `until` and `counts`; never for a resolving folder. In a folder with `until`, it stays out until that date (in the record's `fields`); from that date it is *back*: it shows, whatever its state and age. A shown session carries its folder id (empty when none) and whether it is back. It still counts only by its needs and a permission prompt.
 3. **Orphan items.** An item whose `session` is empty or unknown shows in its project under a "no session" entry.
 4. **Count.** Open items plus sessions in `permission`. An idle (`waiting`) session shows but does not count.
 5. **Order.** Projects: higher count first, then name (case-insensitive). Sessions: `permission`, `waiting`, `working`, no session, `closed`; then more items first; then the newest `updated` first. Items: priority (`urgent`, `high`, `normal`, `low`), then oldest `created` first; ties keep the file-name order.
 6. **Marks (view only).** A need is *blocked* when an entry of `depends_on` names another open need (by id or key), and *overdue* when `due` is before today.
-7. **Folder counts.** For each folder: the open needs in it (and how many are back), and for a resolving folder the resolved needs in it.
+7. **Folder counts.** For each folder: the open needs in it (and how many are back), and for a resolving folder the resolved needs in it; 1.2: also the number of session records whose `folder` is that folder.
 8. **Project docs reminder.** A project in the view whose config entry has no `docs` (or which has no entry) shows a reminder, id `docs:<project>`, unless its entry has `docs_reminder: false`. It is listed with the project and does not count.

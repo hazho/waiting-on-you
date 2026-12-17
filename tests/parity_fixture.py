@@ -46,6 +46,8 @@ def write(base: Path) -> dict:
     need("Parts", folder="vendor")
     need("Maybe", folder="someday")
     woy.move_item(home, need("Finished")["id"], "done", {"note": "ok"})
+    woy.move_session(home, "a-idle", "delayed", {"delayed_to": "2999-01-01"})  # idle and delayed: hidden
+    woy.move_session(home, "b-old", "delayed", {"delayed_to": "2000-01-01"})   # idle for long, but back: shown
     expected = woy.summarize(woy.build_view(home))
     (base / "expected.json").write_text(json.dumps(expected, indent=1), encoding="utf-8")
     return expected

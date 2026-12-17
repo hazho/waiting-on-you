@@ -93,9 +93,10 @@ The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` know
 | `add --kind K --title T [--key] [--ref] [--detail]` | add a need, or update the open one with the same key |
 | `done KEY [--note]` / `dismiss KEY` / `reopen KEY` | resolve a need, or bring it back |
 | `delay KEY --to DATE [--reason]` | put a need away until a date (`2026-12-20`, `tomorrow`, `3d`, `2w`); it comes back by itself |
-| `archive KEY [--reason]` / `move KEY FOLDER [--set K=V]` | put a need in a folder (`inbox` takes it out) |
+| `archive KEY [--reason]` / `move KEY FOLDER [--set K=V] [--note] [--priority] [--due]` | put a need in a folder (`inbox` takes it out) |
+| `move-session SESSION FOLDER [--set K=V] [--note] [--priority] [--due]` | put a whole session in a folder, with all its open needs (`inbox` takes it out) |
 | `folder list` / `folder add NAME [--color] [--icon] [--field K:TYPE[:LABEL][!]] [--no-count]` / `folder edit` | your folders |
-| `list --folder NAME` | the needs in one folder |
+| `list --folder NAME` | the sessions and needs in one folder |
 | `link KEY --depends-on OTHER --related-to OTHER [--remove]` / `edit KEY [--due] [--priority]` | links, due date, priority |
 | `open SESSION [--print]` | resume a session in its folder (`claude --resume` / `codex resume`); a unique start of the id is enough |
 | `label TEXT` | name the current session |
@@ -126,7 +127,14 @@ waiting-on-you delay release-notes --to 3d --reason "after the freeze"
 
 A need in your own folder still counts as waiting, unless the folder was made with `--no-count`. Every need can also have a **priority** (urgent, high, normal, low; the list is ordered by it), a **due** date (shown red when overdue), and links to other needs: **depends on** (it shows as blocked while the other is open) and **related to**. Agents can set all of these with `add --folder --set --priority --due --depends-on --related-to`.
 
-In VS Code, the sidebar has three sections: **Waiting On You**, **Folders (categories)** (each folder with its needs) and **Project Docs**; right-click a need to move, delay, archive, restore, link, set its due date or priority.
+**A whole session** can go in a folder too: every open need of it moves there with the same values, and an idle session in Delayed leaves the list until its date, then comes back. A need the agent adds later still arrives in the inbox.
+
+```sh
+waiting-on-you move-session a1b2c3d4 delayed --set delayed_to=2w --note "after the release"
+waiting-on-you move-session a1b2c3d4 inbox
+```
+
+In VS Code, the sidebar has three sections: **Waiting On You**, **Folders (categories)** (each folder with its sessions and needs) and **Project Docs**. Right-click a need and pick **Add to folder...** (or Delay, Archive), or right-click a session and pick **Add session to folder...**. One form opens: pick a row to change it (the folder, its own fields, marked `*` when required, then the note, priority, due date and links), then **Save**. Restore takes a need or a session out of its folder.
 
 ## Appearance (VS Code)
 

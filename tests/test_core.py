@@ -588,6 +588,87 @@ class DocsReminder(StoreCase):
         self.assertEqual({p["name"]: p["reminders"] for p in view["projects"]}, {"Proj": [], "blog": []})
         self.assertIs(next(c for c in woy.load_config(self.home)["projects"] if c["name"] == "blog")["docs_reminder"], False)
 
+class SessionFolders(StoreCase):
+    def need(self, title, sid="s1"):
+        return woy.add_item(self.home, kind="action", title=title, session=sid, cwd=self.root)[0]
+
+    def entries(self, view):
+        return {e["session"].get("id"): e for p in view["projects"] for e in p["sessions"]}
+
+    def age(self, sid):
+        path = woy.session_path(self.home, sid)
+        old = woy.read_json(path)
+        old["updated"] = "2020-01-01T00:00:00Z"
+        woy.write_json(path, old)
+
+    def test_move_session_moves_its_needs(self):
+        self.hook("Stop", sid="s1")
+        self.hook("Stop", sid="s2")
+        a, b, c = self.need("One"), self.need("Two"), self.need("Other", sid="s2")
+        record, moved = woy.move_session(self.home, "s1", "Delayed", {"delayed_to": "2999-01-01"}, note="after the trip",
+                                         priority="high", due="2999-02-01")
+        self.assertEqual(sorted(moved), sorted([a["id"], b["id"]]))
+        self.assertEqual((record["folder"], record["note"]), ("delayed", "after the trip"))
+        for ref in moved:
+            it = woy.find_item(self.home, ref)
+            self.assertEqual((it["folder"], it["fields"]["delayed"]["delayed_to"], it["priority"], it["due"], it["note"]),
+                             ("delayed", "2999-01-01", "high", "2999-02-01", "after the trip"))
+        self.assertEqual(woy.find_item(self.home, c["id"])["folder"], "")
+        view = woy.build_view(self.home)
+        self.assertNotIn("s1", self.entries(view))  # idle and its needs delayed: out of the list
+        self.assertIn("s2", self.entries(view))
+        delayed = next(f for f in view["folders"] if f["id"] == "delayed")
+        self.assertEqual((delayed["count"], delayed["back"], delayed["sessions"]), (2, 0, 1))
+        self.assertEqual(woy.summarize(view)["folders"]["delayed"], [2, 0, 1])
+        _, moved = woy.move_session(self.home, "s1", "inbox")  # out of the folder: its needs are in the inbox again
+        self.assertEqual({woy.find_item(self.home, r)["folder"] for r in moved}, {""})
+        self.assertEqual(woy.load_session_folders(self.home)["s1"]["folder"], "")
+        self.assertIn("s1", self.entries(woy.build_view(self.home)))
+
+    def test_idle_session_comes_back(self):
+        self.hook("Stop", sid="s3")
+        woy.move_session(self.home, "s3", "delayed", {"delayed_to": "2999-01-01"})
+        self.assertNotIn("s3", self.entries(woy.build_view(self.home)))  # recent, but delayed
+        woy.move_session(self.home, "s3", "delayed", {"delayed_to": "2000-01-01"})
+        self.age("s3")
+        view = woy.build_view(self.home)
+        entry = self.entries(view)["s3"]  # back, though idle for long
+        self.assertEqual((entry["folder"], entry["back"]), ("delayed", True))
+        self.assertEqual(view["count"], 0)  # shown, not counted
+        self.assertIn("(back from delayed)", woy.render_text(view))
+        self.assertEqual(woy.summarize(view)["projects"][0]["sessions"][0]["back"], True)
+        woy.move_session(self.home, "s3", "inbox")
+        self.assertNotIn("s3", self.entries(woy.build_view(self.home)))  # out of the folder and idle for long
+
+    def test_checks_before_writing_and_cli(self):
+        self.hook("Stop", sid="s2")
+        c = self.need("Other", sid="s2")
+        with self.assertRaises(ValueError):
+            woy.move_session(self.home, "s2", "delayed")  # Delayed to is required
+        with self.assertRaises(ValueError):
+            woy.move_session(self.home, "s2", "archived", due="someday")
+        with self.assertRaises(LookupError):
+            woy.move_session(self.home, "s2", "nowhere")
+        self.assertEqual(woy.find_item(self.home, c["id"])["folder"], "")
+        self.assertEqual(woy.load_session_folders(self.home), {})
+        woy.move_session(self.home, "s2", "done", {"note": "all done"})
+        self.assertEqual(woy.load_items(self.home), [])  # Done resolves the needs
+        self.assertEqual(woy.find_item(self.home, c["id"], "resolved")["status"], "done")
+        self.assertNotIn("s2", self.entries(woy.build_view(self.home)))  # idle, in Done
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(woy.main(["move-session", "s2", "archived", "--note", "old"]), 0)
+            self.assertEqual(woy.main(["list", "--folder", "archived"]), 0)
+            self.assertEqual(woy.main(["folder", "list"]), 0)
+            self.assertEqual(woy.main(["move", c["id"], "inbox", "--note", "back", "--priority", "low"]), 0)
+        text = out.getvalue()
+        self.assertIn("session s2 -> archived (0 needs moved)", text)
+        self.assertIn("[session]", text)
+        self.assertIn("0 needs, 1 session", text)
+        moved = woy.find_item(self.home, c["id"])
+        self.assertEqual((moved["note"], moved["priority"]), ("back", "low"))
+
+
 class Parity(unittest.TestCase):
     """The fixture the extension's tests read (tests/parity_fixture.py) gives the view the Python side expects."""
 
@@ -597,10 +678,13 @@ class Parity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             expected = parity_fixture.write(Path(tmp))
             self.assertEqual(expected["count"], 7)
-            self.assertEqual(expected["folders"], {"delayed": [2, 1], "done": [1, 0], "archived": [0, 0],
-                                                   "vendor": [1, 0], "someday": [1, 0]})
+            self.assertEqual(expected["folders"], {"delayed": [2, 1, 2], "done": [1, 0, 0], "archived": [0, 0, 0],
+                                                   "vendor": [1, 0, 0], "someday": [1, 0, 0]})
             states = [e["state"] for e in expected["projects"][0]["sessions"]]
             self.assertEqual(states[0], "permission")
+            sessions = {e["id"]: e for p in expected["projects"] for e in p["sessions"]}
+            self.assertNotIn("a-idle", sessions)  # idle, delayed to 2999
+            self.assertEqual((sessions["b-old"]["folder"], sessions["b-old"]["back"]), ("delayed", True))
 
 
 if __name__ == "__main__":
