@@ -28,8 +28,10 @@ const Uri = {
 };
 const disposable = { dispose() {} };
 // Answers for quick picks and input boxes, in order: each is a function of what was shown.
-const answers = { pick: [], input: [] };
+const answers = { pick: [], input: [], info: [] };
 const errors = [];
+const executed = []; // [command id, ...arguments] for each executeCommand
+const copied = [];
 const vscode = {
   EventEmitter, TreeItem, ThemeIcon, ThemeColor, MarkdownString, FileDecoration, Uri,
   TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
@@ -41,7 +43,7 @@ const vscode = {
     createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
     createOutputChannel: () => ({ appendLine() {}, show() {}, dispose() {} }),
     registerFileDecorationProvider: (p) => { trees.decorations = p; return disposable; },
-    showInformationMessage: () => Promise.resolve(undefined),
+    showInformationMessage: (text, ...buttons) => Promise.resolve(answers.info.length ? answers.info.shift()(text, buttons) : undefined),
     showWarningMessage: () => Promise.resolve(undefined),
     showErrorMessage: (text) => { errors.push(text); return Promise.resolve(undefined); },
     showQuickPick: (items, opts) => Promise.resolve(answers.pick.length ? answers.pick.shift()(items, opts) : undefined),
@@ -56,9 +58,9 @@ const vscode = {
   },
   commands: {
     registerCommand: (id, fn) => { commands[id] = fn; return disposable; },
-    executeCommand: () => Promise.resolve(undefined),
+    executeCommand: (id, ...args) => { executed.push([id, ...args]); return Promise.resolve(undefined); },
   },
-  env: { clipboard: { writeText: () => Promise.resolve() }, openExternal: () => Promise.resolve(true) },
+  env: { clipboard: { writeText: (text) => { copied.push(text); return Promise.resolve(); } }, openExternal: () => Promise.resolve(true) },
 };
 
 const realLoad = Module._load;
@@ -141,7 +143,7 @@ test('the extension activates and draws every view', async () => {
     assert.match(parts.treeItem.description, /overdue 2000-01-01/);
     assert.match(parts.treeItem.description, /blocked/);
     for (const id of ['waitingOnYou.moveToFolder', 'waitingOnYou.delay', 'waitingOnYou.archive', 'waitingOnYou.restore', 'waitingOnYou.newFolder',
-      'waitingOnYou.sessionToFolder', 'waitingOnYou.restoreSession']) {
+      'waitingOnYou.sessionToFolder', 'waitingOnYou.restoreSession', 'waitingOnYou.newChat']) {
       assert.ok(commands[id], `${id} is registered`);
     }
 
@@ -178,6 +180,49 @@ test('the extension activates and draws every view', async () => {
     assert.strictEqual(read('session-folders/s1.json').folder, '');
     assert.strictEqual(read('items/open/i4.json').folder, '');
     assert.ok(!walk(trees['waitingOnYou.folders']).some((r) => r.kind === 'fsession'), 'no session left in a folder');
+
+    // A need with no session: Reply offers a new chat in its project's folder, or a session to attach it to.
+    const orphan = needRow('i2');
+    assert.strictEqual(orphan.e.session.id, '', 'i2 has no session');
+    let replyChoices = null;
+    answers.pick.push((items) => { replyChoices = items; return items.find((x) => x.s && x.s.id === 's1'); });
+    await commands['waitingOnYou.reply'](orphan);
+    assert.ok(replyChoices.some((x) => x.id === 'new'), 'a new chat is offered');
+    assert.ok(replyChoices.some((x) => x.s && x.s.id === 's2'), 'each open session of the project is offered');
+    assert.strictEqual(read('items/open/i2.json').session, 's1', 'attached to the chosen session');
+    // A new chat, when the project's folder is this window's: Claude Code opens it with the text typed in.
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: '/w/shop' } }];
+    write('items/open/i6.json', { id: 'i6', key: 'k6', project: 'Shop', session: '', kind: 'answer', title: 'Port?', created: now, updated: now, status: 'open', history: [] });
+    await commands['waitingOnYou.refresh']();
+    answers.pick.push(row('new'));
+    executed.length = 0;
+    await commands['waitingOnYou.reply'](needRow('i6'));
+    assert.deepStrictEqual(executed[0], ['claude-vscode.editor.open', undefined, 'Re "Port?" (k6): ']);
+    assert.strictEqual(copied[copied.length - 1], 'Re "Port?" (k6): ', 'the text is also copied');
+    executed.length = 0;
+    await commands['waitingOnYou.newChat'](walk(trees['waitingOnYou.needs']).find((r) => r.kind === 'project' && r.p.name === 'Shop'));
+    assert.strictEqual(executed[0][0], 'claude-vscode.editor.open', 'Start a chat on a project row');
+    vscode.workspace.workspaceFolders = [];
+
+    // Undo after the form puts back the folder and the values the form changed.
+    const beforeUndo = read('items/open/i1.json');
+    answers.pick.push(row('vendor'), row('priority'), () => 'low', row('save'));
+    answers.info.push((text, buttons) => { assert.match(text, /moved to Vendor/); return buttons[0]; });
+    await commands['waitingOnYou.moveToFolder'](needRow('i1'));
+    const undone = read('items/open/i1.json');
+    assert.deepStrictEqual([undone.folder, undone.priority], [beforeUndo.folder, beforeUndo.priority], 'Undo restores folder and priority');
+
+    // A session back from Delayed with no needs shows in every layout.
+    write('session-folders/s3.json', { session: 's3', folder: 'delayed', fields: { delayed: { delayed_to: '2000-01-01' } } });
+    await commands['waitingOnYou.refresh']();
+    for (const layout of ['projects/sessions/needs', 'projects/needs', 'needs']) {
+      settings.layout = layout;
+      const s3 = walk(trees['waitingOnYou.needs']).find((r) => r.kind === 'session' && r.e.session.id === 's3');
+      assert.ok(s3, `${layout}: the session back from Delayed is drawn`);
+      assert.match(s3.treeItem.description, /back from Delayed/);
+    }
+    settings.layout = 'projects/sessions/needs';
+    assert.deepStrictEqual(answers, { pick: [], input: [], info: [] }, 'every prepared answer was used');
     assert.deepStrictEqual(errors, [], 'no error was shown');
   } finally {
     for (const s of context.subscriptions) if (s && s.dispose) s.dispose();

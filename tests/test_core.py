@@ -126,6 +126,28 @@ class Hooks(StoreCase):
         s = self.hook("SessionStart", sid="c1", cwd=str(self.work / "proj" / "wt-7"))
         self.assertEqual((s["project"], s["label"]), ("Proj", "wt-7"))
 
+    def test_resumed_in_another_folder(self):
+        moved = self.work / "moved-proj"
+        moved.mkdir()
+        self.hook("SessionStart", sid="r1", source="startup")
+        need = woy.add_item(self.home, kind="action", title="Keep my project", session="r1", cwd=self.root)[0]
+        # a prompt from a folder the agent moved to with cd changes nothing
+        s = self.hook("UserPromptSubmit", sid="r1", cwd=str(self.work), prompt="go")
+        self.assertEqual((s["project"], s["cwd"], s["label"]), ("Proj", woy.clean_path(self.root), "main"))
+        # resumed in another folder: the session takes that folder's project, root, cwd and label
+        s = self.hook("SessionStart", sid="r1", source="resume", cwd=str(moved))
+        self.assertEqual((s["project"], s["root"], s["cwd"], s["label"]),
+                         ("moved-proj", woy.clean_path(str(moved)), woy.clean_path(str(moved)), "main"))
+        self.assertIn("resumed in", s["history"][-1]["what"])
+        self.assertIn("was Proj", s["history"][-1]["what"])
+        self.assertEqual(woy.find_item(self.home, need["id"])["project"], "Proj")  # needs keep their project
+        # resumed in a worktree of the first project: back to Proj, labelled by the worktree
+        s = self.hook("SessionStart", sid="r1", source="resume", cwd=str(self.work / "proj" / "wt-7"))
+        self.assertEqual((s["project"], s["label"]), ("Proj", "wt-7"))
+        self.assertEqual(len(s["history"]), 2)
+        s = self.hook("SessionStart", sid="r1", source="resume", cwd=str(self.work / "proj" / "wt-7"))
+        self.assertEqual(len(s["history"]), 2)  # same folder: nothing to change
+
     def test_compact_keeps_state(self):
         self.hook("UserPromptSubmit", prompt="go")
         s = self.hook("SessionStart", source="compact")
@@ -227,6 +249,19 @@ class Items(StoreCase):
             woy.find_session(self.home, "ab")
         with self.assertRaises(LookupError):
             woy.find_session(self.home, "zz")
+
+    def test_attach_a_need_to_a_session(self):
+        self.hook("Stop", sid="abc123")
+        item, _ = woy.add_item(self.home, kind="answer", title="Which port?", session="", project="Proj", cwd=self.root)
+        self.assertEqual(item["session"], "")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(woy.main(["edit", item["id"], "--session", "abc"]), 0)
+        self.assertEqual(woy.find_item(self.home, item["id"])["session"], "abc123")
+        with self.assertRaises(LookupError):
+            woy.edit_item(self.home, item["id"], session="zz")
+        view = woy.build_view(self.home)
+        entry = next(e for p in view["projects"] for e in p["sessions"] if e["session"].get("id") == "abc123")
+        self.assertEqual([i["id"] for i in entry["items"]], [item["id"]])
 
 
 class View(StoreCase):
@@ -667,6 +702,82 @@ class SessionFolders(StoreCase):
         self.assertIn("0 needs, 1 session", text)
         moved = woy.find_item(self.home, c["id"])
         self.assertEqual((moved["note"], moved["priority"]), ("back", "low"))
+
+
+class ReviewFixes030(StoreCase):
+    """Fixes from the 0.3.0 review (issue #20)."""
+
+    def test_move_checks_the_due_date_first(self):
+        self.hook("Stop", sid="s1")
+        a = woy.add_item(self.home, kind="action", title="A", session="s1", cwd=self.root)[0]
+        b = woy.add_item(self.home, kind="action", title="B", session="s1", cwd=self.root)[0]
+        with redirect_stdout(io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertEqual(woy.main(["move", a["id"], b["id"], "archived", "--due", "2026-13-01"]), 1)
+        self.assertEqual([woy.find_item(self.home, r)["status"] for r in (a["id"], b["id"])], ["open", "open"])
+
+    def test_key_after_a_resume_in_another_project(self):
+        moved = self.work / "moved-proj"
+        moved.mkdir()
+        self.hook("SessionStart", sid="r1", source="startup")
+        first, _ = woy.add_item(self.home, kind="approval", title="Deploy?", key="deploy-ok", session="r1", cwd=self.root)
+        self.hook("SessionStart", sid="r1", source="resume", cwd=str(moved))
+        again, created = woy.add_item(self.home, kind="approval", title="Deploy now?", key="deploy-ok", session="r1",
+                                      cwd=str(moved))
+        self.assertFalse(created)
+        self.assertEqual(again["id"], first["id"])
+        self.assertEqual(len(woy.load_items(self.home)), 1)
+
+    def test_broken_projects_in_config(self):
+        env_file = Path(self.tmp.name) / "envfile"
+        self.hook("SessionStart", sid="r2", source="startup")
+        cfg = self.home / "config.json"
+        cfg.write_text(json.dumps({"projects": [None, "x", {"name": "Proj", "root": self.root}]}), encoding="utf-8")
+        s = woy.handle_hook({"hook_event_name": "SessionStart", "session_id": "r2", "source": "resume",
+                             "cwd": str(self.work / "proj" / "wt-7")}, self.home, env={"CLAUDE_ENV_FILE": str(env_file)})
+        self.assertEqual((s["project"], s["label"]), ("Proj", "wt-7"))
+        self.assertIn("WAITING_ON_YOU_SESSION='r2'", env_file.read_text())
+        self.assertEqual([p["name"] for p in woy.build_view(self.home)["projects"]], ["Proj"])
+        cfg.write_text('{"projects": null}', encoding="utf-8")
+        self.assertEqual(woy.build_view(self.home)["projects"][0]["name"], "Proj")  # read as empty, no crash
+        cfg.write_text('{"projects": {"a": 1}}', encoding="utf-8")
+        with redirect_stdout(io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertEqual(woy.main(["project", "add", "X", self.root]), 1)  # a writer never replaces it
+        self.assertEqual(cfg.read_text(encoding="utf-8"), '{"projects": {"a": 1}}')
+
+    def test_a_failed_move_to_the_new_project_keeps_the_event(self):
+        env_file = Path(self.tmp.name) / "envfile"
+        self.hook("UserPromptSubmit", sid="r3", prompt="go")
+        with mock.patch.object(woy, "find_project", side_effect=RuntimeError("boom")):
+            s = woy.handle_hook({"hook_event_name": "SessionStart", "session_id": "r3", "source": "resume",
+                                 "cwd": str(self.work)}, self.home, env={"CLAUDE_ENV_FILE": str(env_file)})
+        self.assertEqual((s["state"], s["project"]), ("waiting", "Proj"))
+        self.assertEqual(woy.read_json(woy.session_path(self.home, "r3"))["state"], "waiting")
+        self.assertIn("WAITING_ON_YOU_SESSION='r3'", env_file.read_text())
+        self.assertIn("RuntimeError: boom", (self.home / "hook-errors.log").read_text(encoding="utf-8"))
+
+    def test_hand_edited_session_folder_records(self):
+        self.hook("Stop", sid="s1")
+        folders = self.home / "session-folders"
+        woy.write_json(folders / "s1.json", {"session": "s1", "folder": ["x"], "fields": [1]})
+        woy.write_json(folders / "b.json", {"session": "s2", "folder": "delayed", "fields": {"delayed": ["x"]}})
+        woy.write_json(folders / "c.json", {"folder": "delayed"})
+        view = woy.build_view(self.home)
+        entry = next(e for p in view["projects"] for e in p["sessions"] if e["session"].get("id") == "s1")
+        self.assertEqual(entry["folder"], "")
+        self.assertEqual(woy.summarize(view)["folders"]["delayed"], [0, 0, 1])
+        woy.render_text(view)
+        record, _ = woy.move_session(self.home, "s1", "delayed", {"delayed_to": "2999-01-01"})
+        self.assertEqual(record["fields"], {"delayed": {"delayed_to": "2999-01-01"}})
+
+    def test_empty_session_ref_is_refused(self):
+        self.hook("Stop", sid="only")
+        item, _ = woy.add_item(self.home, kind="action", title="X", session="", project="Proj", cwd=self.root)
+        for ref in ("", "  "):
+            with self.assertRaises(LookupError):
+                woy.find_session(self.home, ref)
+        with self.assertRaises(LookupError):
+            woy.edit_item(self.home, item["id"], session="")
+        self.assertEqual(woy.find_item(self.home, item["id"])["session"], "")
 
 
 class Parity(unittest.TestCase):

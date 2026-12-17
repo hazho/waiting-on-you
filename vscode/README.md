@@ -29,7 +29,7 @@ Status bar, every window:   (bell) 4 waiting
 - **Sessions, with no work by the agent.** Each Claude Code or Codex session shows its state (working, idle, waiting on a permission prompt), its title and its last message.
 - **Needs the agent records.** An agent runs `waiting-on-you add --kind approval --title "..."` when it needs a decision, a yes, an answer, a key or a review. The need stays until it is done. Paste the [agent snippet](https://github.com/hazho/waiting-on-you/blob/main/docs/AGENTS-snippet.md) into your `CLAUDE.md` or `AGENTS.md`.
 - **A badge and "N waiting" in the status bar** of every window. A notice in the focused window for each new need or permission prompt.
-- **Click a session** to read its last message. **Open** it in Claude Code (Codex: its `codex resume` command is copied). **Reply** opens the session with "Re ..." typed in.
+- **Click a session** to read its last message. **Open** it in Claude Code (Codex: its `codex resume` command is copied). **Reply** opens the session with "Re ..." typed in; a need with no session gets a new chat in its project's folder, or is attached to one of the project's sessions.
 - **Done, Dismiss, Undo** on each need. Nothing is deleted.
 - **Folders:** Delayed (comes back on its date), Done, Archived, and your own folders with a colour and fields. Priorities, due dates, and "depends on" and "related to" links between needs.
 - **Add to folder, one form:** right-click a need (**Add to folder...**, Delay, Archive) or a whole session (**Add session to folder...**: all its open needs go with it). Pick a row to set the folder's own fields and the note, priority, due date and links, then Save.
