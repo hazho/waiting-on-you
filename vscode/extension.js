@@ -126,10 +126,12 @@ function sessionNode(p, e, where = 'tree') {
   ti.id = `session:${s.id || `none:${p.name}`}`;
   let description = e.state === 'none' ? '' : m.fillTemplate(style('session', 'description', '{state} {age}{tool}'), values);
   if (where === 'flat') description = m.fillTemplate('{d} · {project}', { d: description, project: p.name });
-  ti.description = description;
+  const folder = e.folder ? folderDefs().find((f) => f.id === e.folder) : null;
+  const mark = folder ? `${e.back ? 'back from ' : ''}${folder.name}` : '';
+  ti.description = [description, mark].filter(Boolean).join(' · ');
   ti.iconPath = themeIcon(STATE_ICON[e.state] || 'circle-outline', color);
   decorate(ti, 'session', s.id || `none:${p.name}`, color, '');
-  ti.contextValue = s.id ? 'session' : 'orphan';
+  ti.contextValue = !s.id ? 'orphan' : (folder ? 'session-in-folder' : 'session');
   const node = { kind: 'session', p, e, treeItem: ti };
   if (s.id) {
     ti.tooltip = sessionTooltip(s, e.state);
@@ -290,10 +292,11 @@ class FoldersProvider {
 function folderNodes(view) {
   const counts = new Map((view.folders || []).map((f) => [f.id, f]));
   return (view.folderDefs || []).map((f) => {
-    const c = counts.get(f.id) || { count: 0, back: 0 };
-    const ti = new vscode.TreeItem(f.name, c.count ? COLLAPSE.Collapsed : COLLAPSE.None);
+    const c = counts.get(f.id) || { count: 0, back: 0, sessions: 0 };
+    const ti = new vscode.TreeItem(f.name, c.count || c.sessions ? COLLAPSE.Collapsed : COLLAPSE.None);
     ti.id = `folder:${f.id}`;
     ti.description = [c.count ? `${c.count}` : '', c.back ? `${c.back} back` : '',
+      c.sessions ? `${c.sessions} session${c.sessions === 1 ? '' : 's'}` : '',
       f.resolves ? 'resolved' : (f.until ? `until ${f.until}` : (f.counts === false ? 'not counted' : ''))].filter(Boolean).join(' · ');
     ti.iconPath = themeIcon(f.icon || 'folder', f.color);
     decorate(ti, 'folder', f.id, f.color, '');
@@ -307,7 +310,7 @@ function folderNodes(view) {
 function folderChildren(folder) {
   let result;
   try { result = m.folderItems(storeHome(), folder.id); } catch { return []; }
-  return result.items.slice(0, 200).map((it) => {
+  return folderSessionNodes(folder).concat(result.items.slice(0, 200).map((it) => {
     const ti = new vscode.TreeItem(it.title || '(no title)', COLLAPSE.None);
     ti.id = `fitem:${folder.id}:${it.id}`;
     ti.description = [valuesText(folder, folderValues(it, folder.id)), it.project].filter(Boolean).join(' · ');
@@ -317,47 +320,156 @@ function folderChildren(folder) {
     const n = { kind: 'item', p: { name: it.project, conf: findConf(it.project) }, e: { session: { id: it.session || '', label: '' } }, it, treeItem: ti };
     ti.command = { command: 'waitingOnYou.showItem', title: 'Show need', arguments: [n] };
     return n;
+  }));
+}
+
+// The Folders view lists the sessions put in a folder (with "Add session to folder..."), above its needs.
+function folderSessionNodes(folder) {
+  const home = storeHome();
+  let records;
+  try { records = m.folderSessions(home, folder.id); } catch { return []; }
+  return records.slice(0, 100).map((r) => {
+    const s = m.readJson(path.join(home, 'sessions', `${m.safeName(r.session)}.json`)) || { id: r.session, label: '?', title: '' };
+    const state = m.effectiveState(s);
+    const ti = new vscode.TreeItem(sessionTitle(s), COLLAPSE.None);
+    ti.id = `fsession:${folder.id}:${r.session}`;
+    ti.description = ['session', valuesText(folder, (r.fields || {})[folder.id] || {}), s.project].filter(Boolean).join(' · ');
+    ti.iconPath = themeIcon('comment-discussion', folder.color);
+    const md = sessionTooltip(s, state);
+    if (r.note) md.appendMarkdown(`\n\n**Note:** ${r.note}`);
+    ti.tooltip = md;
+    ti.contextValue = 'fsession';
+    const node = { kind: 'fsession', folder, record: r, p: { name: s.project || '?' }, e: { session: s, state, items: [] }, treeItem: ti };
+    ti.command = { command: 'waitingOnYou.showSession', title: 'Show session', arguments: [node] };
+    return node;
   });
 }
 
-// Asks for each field of a folder (date, number, choice or text) and returns the values, or undefined when cancelled.
-async function askFields(folder, it) {
-  const current = it ? folderValues(it, folder.id) : {};
-  const values = {};
-  for (const f of folder.fields || []) {
-    const label = `${folder.name}: ${f.label || f.key}${f.required ? '' : ' (optional)'}`;
-    let v;
-    if (f.type === 'choice') {
-      const items = (f.choices || []).map((c) => ({ label: c }));
-      if (!f.required) items.unshift({ label: '', description: '(none)' });
-      const pick = await vscode.window.showQuickPick(items, { placeHolder: label });
-      if (!pick) return undefined;
-      v = pick.label;
-    } else {
-      v = await vscode.window.showInputBox({
-        prompt: label,
-        value: current[f.key] !== undefined ? String(current[f.key]) : '',
-        placeHolder: f.type === 'date' ? 'YYYY-MM-DD, tomorrow, 3d, 2w' : '',
-        validateInput: (text) => {
-          if (f.required && !text.trim()) return `${f.label || f.key} is required`;
-          try { m.parseField(f, text); return undefined; } catch (err) { return err.message; }
-        },
-      });
-      if (v === undefined) return undefined;
-    }
-    values[f.key] = v;
-  }
-  return values;
+// ------------------------------------------------------------------ the folder form
+
+const SEPARATOR = vscode.QuickPickItemKind ? vscode.QuickPickItemKind.Separator : undefined;
+
+function shownValue(v, empty = '(empty)') {
+  if (v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length)) return empty;
+  return Array.isArray(v) ? v.join(', ') : String(v);
 }
 
-async function pickFolder(it) {
-  const items = [{ label: '$(inbox) Inbox', description: 'out of every folder', id: m.INBOX }];
+function dueCheck(text) {
+  const t = text.trim().toLowerCase();
+  if (!t || t === 'none') return undefined;
+  try { m.parseDate(text); return undefined; } catch (err) { return err.message; }
+}
+
+// One field of a folder: picked from its choices, else typed (checked while typing). Undefined: stepped back.
+async function askField(folder, f, current) {
+  const label = `${folder.name}: ${f.label || f.key}${f.required ? '' : ' (optional)'}`;
+  if (f.type === 'choice') {
+    const items = (f.choices || []).map((c) => ({ label: c, description: c === current ? '(now)' : '' }));
+    if (!f.required) items.unshift({ label: '', description: '(none)' });
+    const pick = await vscode.window.showQuickPick(items, { placeHolder: label });
+    return pick ? pick.label : undefined;
+  }
+  return vscode.window.showInputBox({
+    prompt: label,
+    value: current !== undefined && current !== null ? String(current) : '',
+    placeHolder: f.type === 'date' ? 'YYYY-MM-DD, tomorrow, 3d, 2w' : '',
+    validateInput: (text) => {
+      if (f.required && !text.trim()) return `${f.label || f.key} is required`;
+      try { m.parseField(f, text); return undefined; } catch (err) { return err.message; }
+    },
+  });
+}
+
+// A folder to move to; inbox: offer "Inbox" (out of every folder); exclude: the folder it is in now.
+async function pickFolder(title, { inbox = true, exclude = '' } = {}) {
+  const items = inbox ? [{ label: '$(inbox) Inbox', description: 'out of every folder', id: m.INBOX }] : [];
   for (const f of folderDefs()) {
-    if (it && m.folderOf(it) === f.id) continue;
+    if (exclude && f.id === exclude) continue;
     items.push({ label: `$(${f.icon || 'folder'}) ${f.name}`, description: f.description || '', id: f.id });
   }
-  const pick = await vscode.window.showQuickPick(items, { placeHolder: `Move "${it ? it.title : ''}" to...` });
+  const pick = await vscode.window.showQuickPick(items, { placeHolder: `Move ${title} to...` });
   return pick && pick.id;
+}
+
+// The open needs a need can link to, with the current links ticked. Returns the chosen refs (key, else id).
+async function pickLinks(it, current, placeHolder) {
+  const view = TREE_STATE.view;
+  const items = [];
+  const seen = new Set();
+  for (const p of (view ? view.projects : [])) for (const e of p.sessions) for (const other of e.items) {
+    if (other.id === it.id) continue;
+    const ref = other.key || other.id;
+    seen.add(other.id);
+    if (other.key) seen.add(other.key);
+    items.push({ label: other.title, description: `${p.name} / ${e.session.label || 'no session'}`, ref, picked: current.includes(ref) || current.includes(other.id) });
+  }
+  for (const ref of current) if (!seen.has(ref)) items.push({ label: ref, description: 'not open now', ref, picked: true });
+  if (!items.length) { vscode.window.showInformationMessage('Waiting On You: no other open need to link.'); return undefined; }
+  const picks = await vscode.window.showQuickPick(items, { placeHolder, canPickMany: true });
+  return picks && picks.map((x) => x.ref);
+}
+
+// One form to put a need or a whole session in a folder. Rows: Save; the folder; its own fields (* = required);
+// then the basic values: note, priority, due date and, for a need, its links. Pick a row to change it; Escape
+// on the form cancels. Returns { folder, values, changes } (changes: only the basic values that were changed).
+async function folderForm({ subject, folderId, current, basic, it = null, session = false }) {
+  let folder = m.findFolder(folderDefs(), folderId);
+  if (!folder) return undefined;
+  const typed = {}; // per folder id, so going back to a folder keeps what was typed for it
+  const valuesOf = (f) => { if (!typed[f.id]) typed[f.id] = { ...(current(f.id) || {}) }; return typed[f.id]; };
+  const b = { ...basic };
+  const changed = new Set();
+  const keep = session ? '(each need keeps its own)' : '(empty)';
+  let problem = '';
+  for (;;) {
+    const mine = valuesOf(folder);
+    const fields = folder.fields || [];
+    const rows = [
+      { label: '$(check) Save', description: problem || `to ${folder.name}`, id: 'save' },
+      { label: '$(folder) Folder', description: folder.name, detail: folder.description || undefined, id: 'folder' },
+    ];
+    const sep = (label) => { if (SEPARATOR !== undefined) rows.push({ label, kind: SEPARATOR }); };
+    if (fields.length) sep(`${folder.name} fields`);
+    for (const f of fields) {
+      rows.push({ label: `$(symbol-field) ${f.label || f.key}${f.required ? ' *' : ''}`, description: shownValue(mine[f.key]), id: `field:${f.key}`, field: f });
+    }
+    sep(session ? 'Basic (for the session and each of its needs)' : 'Basic');
+    if (!fields.some((f) => f.key === 'note')) rows.push({ label: '$(note) Note', description: shownValue(b.note), id: 'note' });
+    rows.push({ label: '$(arrow-up) Priority', description: shownValue(b.priority, keep), id: 'priority' });
+    rows.push({ label: '$(calendar) Due date', description: shownValue(b.due, keep), id: 'due' });
+    if (it) {
+      rows.push({ label: '$(arrow-right) Depends on', description: shownValue(b.depends_on), id: 'depends_on' });
+      rows.push({ label: '$(link) Related to', description: shownValue(b.related_to), id: 'related_to' });
+    }
+    const pick = await vscode.window.showQuickPick(rows, { title: subject, placeHolder: 'Pick a row to change it, then Save (Escape cancels)', ignoreFocusOut: true });
+    if (!pick) return undefined;
+    problem = '';
+    if (pick.id === 'save') {
+      try { m.applyFields(folder, {}, mine); } catch (err) { problem = `$(error) ${err.message}`; continue; }
+      const changes = {};
+      for (const k of changed) changes[k] = b[k];
+      return { folder, values: mine, changes };
+    }
+    if (pick.id === 'folder') {
+      const id = await pickFolder(subject, { inbox: false });
+      if (id) folder = m.findFolder(folderDefs(), id) || folder;
+    } else if (pick.field) {
+      const v = await askField(folder, pick.field, mine[pick.field.key]);
+      if (v !== undefined) mine[pick.field.key] = v;
+    } else if (pick.id === 'note') {
+      const v = await vscode.window.showInputBox({ prompt: `Note on ${subject}`, value: b.note || '' });
+      if (v !== undefined) { b.note = v; changed.add('note'); }
+    } else if (pick.id === 'priority') {
+      const v = await vscode.window.showQuickPick(m.PRIORITIES, { placeHolder: `Priority (now ${b.priority || 'normal'})` });
+      if (v) { b.priority = v; changed.add('priority'); }
+    } else if (pick.id === 'due') {
+      const v = await vscode.window.showInputBox({ prompt: 'Due date (none to clear)', value: b.due || '', placeHolder: 'YYYY-MM-DD, tomorrow, 3d, 2w, none', validateInput: dueCheck });
+      if (v !== undefined) { b.due = v.trim().toLowerCase() === 'none' ? '' : v.trim(); changed.add('due'); }
+    } else if (pick.id === 'depends_on' || pick.id === 'related_to') {
+      const v = await pickLinks(it, b[pick.id] || [], pick.id === 'depends_on' ? `"${it.title}" waits for...` : `"${it.title}" is related to...`);
+      if (v) { b[pick.id] = v; changed.add(pick.id); }
+    }
+  }
 }
 
 async function pickOtherNeed(it, placeHolder) {
@@ -727,21 +839,52 @@ function activate(context) {
     try { m.moveToFolder(storeHome(), moved.id, previous || m.INBOX, {}); } catch (err) { vscode.window.showErrorMessage(`Waiting On You: ${err.message}`); }
     refresh();
   };
-  const moveNode = async (node, folderId, preset) => {
+  // A need into a folder through the form (Inbox needs no form); Delay and Archive open it preset to their folder.
+  const moveNode = async (node, folderId) => {
     if (!node || !node.it) return;
     const it = node.it;
-    const target = folderId || await pickFolder(it);
-    if (!target) return;
-    const folder = target === m.INBOX ? null : m.findFolder(folderDefs(), target);
-    let values = preset || {};
-    if (folder && !preset) {
-      const asked = await askFields(folder, it);
-      if (asked === undefined) return;
-      values = asked;
-    }
     const previous = m.folderOf(it) || m.INBOX;
+    const target = folderId || await pickFolder(`"${it.title}"`, { exclude: m.folderOf(it) });
+    if (!target) return;
     try {
-      await afterMove(m.moveToFolder(storeHome(), it.id, target, values), previous, `moved to ${folder ? folder.name : 'Inbox'}`);
+      if (target === m.INBOX) { await afterMove(m.moveToFolder(storeHome(), it.id, m.INBOX, {}), previous, 'moved to Inbox'); return; }
+      const result = await folderForm({
+        subject: `"${it.title}"`, folderId: target, current: (fid) => folderValues(it, fid), it,
+        basic: { note: it.note || '', priority: it.priority || 'normal', due: it.due || '', depends_on: it.depends_on || [], related_to: it.related_to || [] },
+      });
+      if (!result) return;
+      const moved = m.moveToFolder(storeHome(), it.id, result.folder.id, result.values);
+      if (moved && Object.keys(result.changes).length) m.editItem(storeHome(), it.id, result.changes);
+      await afterMove(moved, previous, `moved to ${result.folder.name}`);
+    } catch (err) {
+      vscode.window.showErrorMessage(`Waiting On You: ${err.message}`);
+    }
+  };
+  // A whole session into a folder: the session and every open need of it (Inbox takes it out again).
+  const sessionToFolder = async (node, folderId) => {
+    const s = node && node.e && node.e.session;
+    if (!s || !s.id) return;
+    const home = storeHome();
+    const record = m.loadSessionFolders(home).get(s.id) || {};
+    const target = folderId || await pickFolder(`session "${sessionTitle(s)}"`, { exclude: record.folder || '' });
+    if (!target) return;
+    try {
+      if (target === m.INBOX) {
+        const { moved } = m.moveSessionToFolder(home, s.id, m.INBOX, {});
+        refresh();
+        vscode.window.showInformationMessage(`Waiting On You: session "${sessionTitle(s)}" is out of its folder (${moved.length} open need${moved.length === 1 ? '' : 's'} in the inbox).`);
+        return;
+      }
+      const open = m.readDir(path.join(home, 'items', 'open')).filter((it) => it.session === s.id).length;
+      const result = await folderForm({
+        subject: `session "${sessionTitle(s)}" (${open} open need${open === 1 ? '' : 's'})`, folderId: target, session: true,
+        current: (fid) => (record.fields || {})[fid], basic: { note: record.note || '', priority: '', due: '' },
+      });
+      if (!result) return;
+      const { moved } = m.moveSessionToFolder(home, s.id, result.folder.id, result.values, result.changes);
+      refresh();
+      vscode.window.showInformationMessage(`Waiting On You: session "${sessionTitle(s)}" moved to ${result.folder.name} (${moved.length} need${moved.length === 1 ? '' : 's'} with it).`, 'Show folders')
+        .then((pick) => { if (pick) vscode.commands.executeCommand('waitingOnYou.folders.focus'); });
     } catch (err) {
       vscode.window.showErrorMessage(`Waiting On You: ${err.message}`);
     }
@@ -792,7 +935,9 @@ function activate(context) {
   reg('waitingOnYou.moveToFolder', (node) => moveNode(node));
   reg('waitingOnYou.delay', (node) => moveNode(node, 'delayed'));
   reg('waitingOnYou.archive', (node) => moveNode(node, 'archived'));
-  reg('waitingOnYou.restore', (node) => moveNode(node, m.INBOX, {}));
+  reg('waitingOnYou.restore', (node) => moveNode(node, m.INBOX));
+  reg('waitingOnYou.sessionToFolder', (node) => sessionToFolder(node));
+  reg('waitingOnYou.restoreSession', (node) => sessionToFolder(node, m.INBOX));
   reg('waitingOnYou.addDependency', (node) => linkNode(node, 'depends'));
   reg('waitingOnYou.addRelated', (node) => linkNode(node, 'related'));
   reg('waitingOnYou.removeLink', (node) => unlinkNode(node));

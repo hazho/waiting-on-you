@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Put a need or a whole session in a folder through one form (#8). VS Code: **Add to folder...** on a need (Delay and Archive open the same form) and **Add session to folder...** on a session. The form lists Save, the folder, the folder's own fields (`*` when required) and the basic values: note, priority, due date and, for a need, its "depends on" and "related to" links. Pick a row to change it; Save says what is missing.
+- A whole session in a folder: every open need of it moves there with the same values. An idle session in Delayed leaves the list until its date, then comes back (even when it has been idle for long); in Done or Archived it stays out. The Folders section lists the sessions in each folder, with **Take session out of its folder**. A need the agent adds later still arrives in the inbox.
+- CLI: `move-session SESSION FOLDER [--set K=V] [--note] [--priority] [--due]`, and `move` takes `--note`, `--priority` and `--due`. `list --folder` and `folder list` show the sessions in a folder.
+- Store format 1.2 (`docs/SPEC.md`): `session-folders/<session id>.json`, never written by hooks. Version 1 and 1.1 stores need no change.
+
 ## 0.2.2
 
 - VS Code: the sidebar has three sections again: **Waiting On You**, **Folders (categories)** and **Project Docs** (#15). The extension says once that folders have their own section, with a button that shows it (VS Code can keep a section added by an update hidden until the window reloads).

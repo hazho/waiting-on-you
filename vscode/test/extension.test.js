@@ -27,9 +27,13 @@ const Uri = {
   from: (c) => ({ ...c, toString: () => `${c.scheme}:${c.path}?${c.query || ''}` }),
 };
 const disposable = { dispose() {} };
+// Answers for quick picks and input boxes, in order: each is a function of what was shown.
+const answers = { pick: [], input: [] };
+const errors = [];
 const vscode = {
   EventEmitter, TreeItem, ThemeIcon, ThemeColor, MarkdownString, FileDecoration, Uri,
   TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+  QuickPickItemKind: { Separator: -1, Default: 0 },
   StatusBarAlignment: { Left: 1, Right: 2 },
   Range: class { constructor(...a) { this.a = a; } },
   window: {
@@ -39,7 +43,9 @@ const vscode = {
     registerFileDecorationProvider: (p) => { trees.decorations = p; return disposable; },
     showInformationMessage: () => Promise.resolve(undefined),
     showWarningMessage: () => Promise.resolve(undefined),
-    showErrorMessage: () => Promise.resolve(undefined),
+    showErrorMessage: (text) => { errors.push(text); return Promise.resolve(undefined); },
+    showQuickPick: (items, opts) => Promise.resolve(answers.pick.length ? answers.pick.shift()(items, opts) : undefined),
+    showInputBox: (opts) => Promise.resolve(answers.input.length ? answers.input.shift()(opts) : undefined),
     state: { focused: false },
   },
   workspace: {
@@ -134,9 +140,45 @@ test('the extension activates and draws every view', async () => {
     assert.match(parts.treeItem.description, /Vendor/);
     assert.match(parts.treeItem.description, /overdue 2000-01-01/);
     assert.match(parts.treeItem.description, /blocked/);
-    for (const id of ['waitingOnYou.moveToFolder', 'waitingOnYou.delay', 'waitingOnYou.archive', 'waitingOnYou.restore', 'waitingOnYou.newFolder']) {
+    for (const id of ['waitingOnYou.moveToFolder', 'waitingOnYou.delay', 'waitingOnYou.archive', 'waitingOnYou.restore', 'waitingOnYou.newFolder',
+      'waitingOnYou.sessionToFolder', 'waitingOnYou.restoreSession']) {
       assert.ok(commands[id], `${id} is registered`);
     }
+
+    // The folder form, on a need: Save first shows what is missing; then a field, the priority, and Save.
+    const read = (rel) => JSON.parse(fs.readFileSync(path.join(home, rel), 'utf8'));
+    const row = (id) => (items) => items.find((x) => x.id === id);
+    const needRow = (id) => walk(trees['waitingOnYou.needs']).find((r) => r.kind === 'item' && r.it.id === id);
+    let formRows = null;
+    answers.pick.push(row('save'), (items) => { formRows = items; return row('field:delayed_to')(items); }, row('priority'), () => 'high', row('save'));
+    answers.input.push(() => '2999-01-01');
+    await commands['waitingOnYou.delay'](needRow('i1'));
+    assert.match(formRows[0].description, /Delayed needs Delayed to/, 'Save shows what is missing');
+    assert.ok(formRows.some((x) => x.kind === -1), 'the form has sections');
+    assert.ok(formRows.some((x) => x.id === 'depends_on'), 'a need has its links in the form');
+    const i1 = read('items/open/i1.json');
+    assert.deepStrictEqual([i1.folder, i1.fields.delayed.delayed_to, i1.priority], ['delayed', '2999-01-01', 'high']);
+    assert.deepStrictEqual([answers.pick.length, answers.input.length], [0, 0], 'the form asked what was expected');
+
+    // A whole session: pick the folder, set its field and a note, Save. It shows in Folders; then take it out.
+    const sessionRow = () => walk(trees['waitingOnYou.needs']).find((r) => r.kind === 'session' && r.e.session.id === 's1');
+    answers.pick.push(row('vendor'), row('field:eta'), row('note'), row('save'));
+    answers.input.push(() => '2026-12-24', () => 'parts first');
+    await commands['waitingOnYou.sessionToFolder'](sessionRow());
+    const record = read('session-folders/s1.json');
+    assert.deepStrictEqual([record.folder, record.fields.vendor.eta, record.note], ['vendor', '2026-12-24', 'parts first']);
+    for (const id of ['i1', 'i3', 'i4']) assert.strictEqual(read(`items/open/${id}.json`).folder, 'vendor', `${id} moved with its session`);
+    assert.match(sessionRow().treeItem.description, /Vendor/);
+    assert.strictEqual(sessionRow().treeItem.contextValue, 'session-in-folder');
+    const vendorRow = walk(trees['waitingOnYou.folders']).find((r) => r.kind === 'folder' && r.folder.id === 'vendor');
+    assert.match(vendorRow.treeItem.description, /1 session/);
+    const inVendor = walk(trees['waitingOnYou.folders']).find((r) => r.kind === 'fsession');
+    assert.strictEqual(inVendor.folder.id, 'vendor', 'the session shows under its folder');
+    await commands['waitingOnYou.restoreSession'](inVendor);
+    assert.strictEqual(read('session-folders/s1.json').folder, '');
+    assert.strictEqual(read('items/open/i4.json').folder, '');
+    assert.ok(!walk(trees['waitingOnYou.folders']).some((r) => r.kind === 'fsession'), 'no session left in a folder');
+    assert.deepStrictEqual(errors, [], 'no error was shown');
   } finally {
     for (const s of context.subscriptions) if (s && s.dispose) s.dispose();
     ext.deactivate();

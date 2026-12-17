@@ -39,7 +39,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 NAME = "Waiting On You"
 KINDS = ("decision", "approval", "answer", "action", "review")
@@ -807,15 +807,20 @@ def move_session(home: Path, session_ref: str, folder_ref: str | None, values: d
         raise LookupError(f"no folder {folder_ref!r} (see: waiting-on-you folder list)")
     if priority and priority not in PRIORITIES:
         raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
+    if due is not None:  # checked before anything is written, like the folder's values below
+        due = "none" if due.strip().lower() in ("", "none") else parse_date(due, today)
     path = session_folder_path(home, sid)
     record = read_json(path) if path.exists() else None
     record = record if isinstance(record, dict) else {"session": sid, "folder": "", "fields": {}, "note": "", "history": []}
-    if folder:  # checks the values once, before anything is written
-        record.setdefault("fields", {})[folder["id"]] = apply_fields(folder, (record.get("fields") or {}).get(folder["id"]), values, today)
+    if not isinstance(record.get("fields"), dict):
+        record["fields"] = {}
+    shared = None
+    if folder:  # checks the values once, before anything is written; every need then gets the same values
+        shared = record["fields"][folder["id"]] = apply_fields(folder, record["fields"].get(folder["id"]), values, today)
     moved = []
     for it in load_items(home, "open"):
         if it.get("session") == sid:
-            move_item(home, it["id"], folder["id"] if folder else INBOX, values, by=by, today=today)
+            move_item(home, it["id"], folder["id"] if folder else INBOX, shared, by=by, today=today)
             if note is not None or priority or due is not None:
                 edit_item(home, it["id"], due=due, priority=priority or None, note=note, by=by)
             moved.append(it["id"])
@@ -823,10 +828,16 @@ def move_session(home: Path, session_ref: str, folder_ref: str | None, values: d
     record.update({"session": sid, "folder": folder["id"] if folder else "", "updated": now})
     if note is not None:
         record["note"] = str(note)
-    record.setdefault("history", []).append(
+    if not isinstance(record.get("history"), list):
+        record["history"] = []
+    record["history"].append(
         {"at": now, "what": f"moved to {folder['name'] if folder else 'Inbox'} by {by or 'agent'} ({len(moved)} needs)"})
     write_json(path, record)
     return record, moved
+
+
+def sessions_text(n) -> str:
+    return f", {n} session{'' if n == 1 else 's'}" if n else ""
 
 
 def folder_sessions(home: Path, folder_id: str) -> list:
@@ -971,6 +982,8 @@ def build_view(home: Path, show_all: bool = False, project_filter: str | None = 
     A session shows when it has open items, waits on a permission prompt, or ended a turn in the
     last idle_hours. Only open items and permission prompts count as waiting on you; a need in a folder
     that does not count (Delayed until its date, for example) stays out. Needs are ordered by priority.
+    A whole session put in a folder (move_session) is out of the list while idle, unless the folder counts;
+    when it comes back from an 'until' folder (Delayed) it shows again, however long it has been idle.
     """
     cfg = load_config(home)
     sessions = load_sessions(home)
@@ -1006,7 +1019,7 @@ def build_view(home: Path, show_all: bool = False, project_filter: str | None = 
         its = by_session.get(sid, [])
         recent = now - parse_iso(s.get("updated")) < idle_hours * 3600
         shows, back = session_folder_state(session_folders.get(sid), folders_by_id, today)
-        visible = show_all or its or state == "permission" or (state == "waiting" and recent and shows)
+        visible = show_all or its or state == "permission" or back or (state == "waiting" and recent and shows)
         if not visible:
             continue
         entry = project_entry(s.get("project") or "?", s.get("root") or "")
@@ -1056,7 +1069,8 @@ def summarize(view: dict) -> dict:
     """The shape of a view without times: used to check that the extension keeps the same rules."""
     return {"count": view["count"], "projects": [
         {"name": p["name"], "count": p["count"], "reminders": [r["id"] for r in p.get("reminders", [])], "sessions": [
-            {"id": e["session"].get("id", ""), "state": e["state"], "items": [i.get("id") for i in e["items"]]}
+            {"id": e["session"].get("id", ""), "state": e["state"], "items": [i.get("id") for i in e["items"]],
+             "folder": e.get("folder") or "", "back": bool(e.get("back"))}
             for e in p["sessions"]]}
         for p in view["projects"]],
         "folders": {f["id"]: [f["count"], f["back"], f.get("sessions", 0)] for f in view.get("folders", [])}}
@@ -1094,7 +1108,8 @@ def render_text(view: dict) -> str:
                 refs = f"  ({', '.join(it.get('refs') or [])})" if it.get("refs") else ""
                 lines.append(f"    [{it.get('kind')}] {it.get('title')}{refs}  <{it.get('key') or it.get('id')}, "
                              f"{age_text(it.get('created'), view['now'])}>{item_marks(it, view)}")
-    shown = [f"{f['name']} {f['count']}" + (f" ({f['back']} back)" if f["back"] else "") for f in view.get("folders", []) if f["count"]]
+    shown = [f"{f['name']} {f['count']}" + (f" ({f['back']} back)" if f["back"] else "") + sessions_text(f.get("sessions"))
+             for f in view.get("folders", []) if f["count"] or f.get("sessions")]
     if shown:
         lines += ["", "Folders: " + ", ".join(shown)]
     return "\n".join(lines)
@@ -1393,6 +1408,7 @@ def cmd_folder(args, home: Path) -> int:
             links = "".join(f"; {k.replace('_', ' ')} {', '.join(f[k])}" for k in ("depends_on", "related_to") if f.get(k))
             print(f"{f['id']}: {f.get('name')}  [{f.get('color') or 'no colour'}, {f.get('icon')}, {rules}]  "
                   f"{c.get('count', 0)} needs" + (f" ({c['back']} back)" if c.get("back") else "")
+                  + sessions_text(c.get("sessions"))
                   + (f"  fields: {fields}" if fields else "") + links)
         return 0
     if not args.name:
@@ -1451,7 +1467,7 @@ def cmd_count(args, home: Path) -> int:
 
 def store_signature(home: Path) -> tuple:
     sig = []
-    for sub in ("config.json", "sessions", "items/open"):
+    for sub in ("config.json", "sessions", "items/open", "session-folders"):
         p = home / sub
         files = [p] if p.is_file() else (sorted(p.glob("*.json")) if p.is_dir() else [])
         for f in files:
