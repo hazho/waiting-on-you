@@ -126,6 +126,28 @@ class Hooks(StoreCase):
         s = self.hook("SessionStart", sid="c1", cwd=str(self.work / "proj" / "wt-7"))
         self.assertEqual((s["project"], s["label"]), ("Proj", "wt-7"))
 
+    def test_resumed_in_another_folder(self):
+        moved = self.work / "moved-proj"
+        moved.mkdir()
+        self.hook("SessionStart", sid="r1", source="startup")
+        need = woy.add_item(self.home, kind="action", title="Keep my project", session="r1", cwd=self.root)[0]
+        # a prompt from a folder the agent moved to with cd changes nothing
+        s = self.hook("UserPromptSubmit", sid="r1", cwd=str(self.work), prompt="go")
+        self.assertEqual((s["project"], s["cwd"], s["label"]), ("Proj", woy.clean_path(self.root), "main"))
+        # resumed in another folder: the session takes that folder's project, root, cwd and label
+        s = self.hook("SessionStart", sid="r1", source="resume", cwd=str(moved))
+        self.assertEqual((s["project"], s["root"], s["cwd"], s["label"]),
+                         ("moved-proj", woy.clean_path(str(moved)), woy.clean_path(str(moved)), "main"))
+        self.assertIn("resumed in", s["history"][-1]["what"])
+        self.assertIn("was Proj", s["history"][-1]["what"])
+        self.assertEqual(woy.find_item(self.home, need["id"])["project"], "Proj")  # needs keep their project
+        # resumed in a worktree of the first project: back to Proj, labelled by the worktree
+        s = self.hook("SessionStart", sid="r1", source="resume", cwd=str(self.work / "proj" / "wt-7"))
+        self.assertEqual((s["project"], s["label"]), ("Proj", "wt-7"))
+        self.assertEqual(len(s["history"]), 2)
+        s = self.hook("SessionStart", sid="r1", source="resume", cwd=str(self.work / "proj" / "wt-7"))
+        self.assertEqual(len(s["history"]), 2)  # same folder: nothing to change
+
     def test_compact_keeps_state(self):
         self.hook("UserPromptSubmit", prompt="go")
         s = self.hook("SessionStart", source="compact")
@@ -227,6 +249,19 @@ class Items(StoreCase):
             woy.find_session(self.home, "ab")
         with self.assertRaises(LookupError):
             woy.find_session(self.home, "zz")
+
+    def test_attach_a_need_to_a_session(self):
+        self.hook("Stop", sid="abc123")
+        item, _ = woy.add_item(self.home, kind="answer", title="Which port?", session="", project="Proj", cwd=self.root)
+        self.assertEqual(item["session"], "")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(woy.main(["edit", item["id"], "--session", "abc"]), 0)
+        self.assertEqual(woy.find_item(self.home, item["id"])["session"], "abc123")
+        with self.assertRaises(LookupError):
+            woy.edit_item(self.home, item["id"], session="zz")
+        view = woy.build_view(self.home)
+        entry = next(e for p in view["projects"] for e in p["sessions"] if e["session"].get("id") == "abc123")
+        self.assertEqual([i["id"] for i in entry["items"]], [item["id"]])
 
 
 class View(StoreCase):

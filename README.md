@@ -97,7 +97,7 @@ The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` know
 | `move-session SESSION FOLDER [--set K=V] [--note] [--priority] [--due]` | put a whole session in a folder, with all its open needs (`inbox` takes it out) |
 | `folder list` / `folder add NAME [--color] [--icon] [--field K:TYPE[:LABEL][!]] [--no-count]` / `folder edit` | your folders |
 | `list --folder NAME` | the sessions and needs in one folder |
-| `link KEY --depends-on OTHER --related-to OTHER [--remove]` / `edit KEY [--due] [--priority]` | links, due date, priority |
+| `link KEY --depends-on OTHER --related-to OTHER [--remove]` / `edit KEY [--due] [--priority] [--session]` | links, due date, priority; `--session` attaches a need to a session |
 | `open SESSION [--print]` | resume a session in its folder (`claude --resume` / `codex resume`); a unique start of the id is enough |
 | `label TEXT` | name the current session |
 | `md [--out FILE]` | write the tree as Markdown (`~/.waiting-on-you/INBOX.md`) |
@@ -105,7 +105,9 @@ The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` know
 | `setup claude-code\|codex [--remove] [--dry-run]` | connect an agent tool |
 | `doctor` | check the store, the hook script and each tool's hooks |
 
-In VS Code: click a session to read its last message; the open icon opens it in Claude Code; **Reply** opens it with "Re ..." typed in; **Done**, **Dismiss** and **Undo** on each need. Codex sessions get their `codex resume` command copied.
+In VS Code: click a session to read its last message; the open icon opens it in Claude Code; **Reply** opens it with "Re ..." typed in; **Done**, **Dismiss** and **Undo** on each need. Codex sessions get their `codex resume` command copied. **Reply** on a need with no session offers a new chat in its project's folder (in a new window when that folder is not open here), or attaches the need to one of the project's sessions. A project row has **Start a chat in this project**.
+
+A chat resumed in another folder (after you moved a project, for example) moves to that folder's project when it starts again. Its needs keep their project.
 
 ## Folders
 

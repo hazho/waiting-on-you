@@ -181,6 +181,12 @@
         "icon": "$(folder)"
       },
       {
+        "command": "waitingOnYou.newChat",
+        "title": "Start a chat in this project",
+        "category": "Waiting On You",
+        "icon": "$(comment-discussion)"
+      },
+      {
         "command": "waitingOnYou.sessionToFolder",
         "title": "Add session to folder...",
         "category": "Waiting On You",
@@ -345,6 +351,16 @@
           "command": "waitingOnYou.copySessionId",
           "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^f?session/",
           "group": "1_open@2"
+        },
+        {
+          "command": "waitingOnYou.newChat",
+          "when": "view == waitingOnYou.needs && viewItem =~ /^(project|orphan)$/",
+          "group": "inline"
+        },
+        {
+          "command": "waitingOnYou.newChat",
+          "when": "view == waitingOnYou.needs && viewItem =~ /^(project|orphan)$/",
+          "group": "1_open@1"
         },
         {
           "command": "waitingOnYou.sessionToFolder",
@@ -541,6 +557,10 @@
         },
         {
           "command": "waitingOnYou.sessionToFolder",
+          "when": "false"
+        },
+        {
+          "command": "waitingOnYou.newChat",
           "when": "false"
         },
         {

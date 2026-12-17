@@ -194,6 +194,22 @@ test('a whole session in a folder; note and links on a need', () => {
   assert.deepStrictEqual([edited.note, edited.depends_on, edited.related_to], ['n', ['b'], []]);
 });
 
+test('attach a need to a session', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-'));
+  const now = m.isoNow();
+  const put = (rel, obj) => { fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true }); fs.writeFileSync(path.join(home, rel), JSON.stringify(obj)); };
+  put('sessions/s1.json', { id: 's1', project: 'P', root: '/p', cwd: '/p', label: 'main', state: 'waiting', since: now, updated: now });
+  put('items/open/n.json', { id: 'n', title: 'Which port?', kind: 'answer', status: 'open', session: '', project: 'P', created: now, history: [] });
+  assert.strictEqual(m.buildView(home).projects[0].sessions.find((e) => !e.session.id).items[0].id, 'n');
+  assert.throws(() => m.attachItem(home, 'n', 'nobody'), /no session/);
+  const it = m.attachItem(home, 'n', 's1');
+  assert.strictEqual(it.session, 's1');
+  assert.match(it.history[it.history.length - 1].what, /attached to session main/);
+  const e = m.buildView(home).projects[0].sessions.find((x) => x.session.id === 's1');
+  assert.deepStrictEqual(e.items.map((i) => i.id), ['n']);
+  assert.strictEqual(m.attachItem(home, 'gone', 's1'), null);
+});
+
 test('project docs reminder', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-'));
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');

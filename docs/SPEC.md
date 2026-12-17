@@ -1,6 +1,6 @@
 # Store format, version 1.2
 
-Version 1.2 adds session folders: a whole session can be put in a folder (`session-folders/`). Version 1.1 added folders, per-folder fields, links, due dates and priorities. Every addition is optional, so a version 1 or 1.1 store is a valid 1.2 store.
+Version 1.2 adds session folders: a whole session can be put in a folder (`session-folders/`); a session resumed in another folder takes that folder's project (SessionStart). Version 1.1 added folders, per-folder fields, links, due dates and priorities. Every addition is optional, so a version 1 or 1.1 store is a valid 1.2 store.
 
 Any tool can read and write the store. This page is the contract that `src/waiting_on_you.py` (CLI, hooks) and `vscode/model.js` (the VS Code extension) both follow. A new viewer (another editor, a menu bar app, a web page) needs only this page.
 
@@ -88,12 +88,13 @@ File names are the id with every character outside `A-Za-z0-9_.-` replaced by `_
 | `permission` | one line: what the open permission prompt asks |
 | `last_prompt`, `last_message` | the last prompt (first 1,000 characters) and the last assistant message (first 4,000) |
 | `end_reason` | from SessionEnd |
+| `history` | 1.2: list of `{ "at": time, "what": text }`: each time the session was resumed in another folder (the last 20) |
 
 ### Events to states
 
 | Event (Claude Code / Codex) | Effect |
 |---|---|
-| SessionStart | `waiting` (not when `source` is `compact`) |
+| SessionStart | `waiting` (not when `source` is `compact`). 1.2: a known session whose `cwd` in the event is another folder (it was resumed there) takes that folder's `project`, `root`, `cwd` and `label`, and a `history` line; its needs keep their `project`. Other events never change these: their `cwd` follows the agent's `cd` |
 | UserPromptSubmit | `working`; `last_prompt`; `title` if empty |
 | Stop | `waiting`; `last_message` (from the event, else the transcript's last assistant text) |
 | Notification, `notification_type` `permission_prompt` or `elicitation_dialog` (Claude Code) | `permission` |
@@ -107,7 +108,7 @@ File names are the id with every character outside `A-Za-z0-9_.-` replaced by `_
 |---|---|
 | `id` | `YYYYMMDD-` and 6 hex characters |
 | `key` | optional stable key: adding with an open key updates that item instead of adding a copy |
-| `project`, `session` | where it belongs (`session` may be empty) |
+| `project`, `session` | where it belongs (`session` may be empty; it can be set later, which attaches the need to that session: `edit --session`, or Reply in the extension) |
 | `kind` | `decision` (choose), `approval` (yes or no), `answer` (a question), `action` (a step only the user can do), `review` (read something) |
 | `title` | one line, at most 200 characters |
 | `detail` | Markdown |

@@ -400,6 +400,21 @@ function editItem(home, id, changes, by = 'you') {
   return writeItem(home, found, it, found.status);
 }
 
+// Attaches a need to a session (a need added without one, for example), as `edit --session` does.
+function attachItem(home, id, sessionId, by = 'you') {
+  const found = findItemFile(home, id);
+  if (!found) return null;
+  const s = readJson(path.join(home, 'sessions', `${safeName(sessionId)}.json`));
+  if (!s || !s.id) throw new Error(`no session "${sessionId}"`);
+  const it = found.item;
+  it.session = s.id;
+  const now = isoNow();
+  it.updated = now;
+  if (!Array.isArray(it.history)) it.history = [];
+  it.history.push({ at: now, what: `attached to session ${s.label || '?'} (${s.id.slice(0, 8)}) by ${by}` });
+  return writeItem(home, found, it, found.status);
+}
+
 // ------------------------------------------------------------------ session folders (same rules as waiting_on_you.py)
 
 function sessionFolderFile(home, sid) { return path.join(home, 'session-folders', `${safeName(sid)}.json`); }
@@ -774,5 +789,5 @@ module.exports = {
   reopenItem, installCore, versionOf, colorId, fillTemplate, badgeText, docsReminders, setProjectDocs, setDocsReminder,
   PRIORITIES, BUILTIN_FOLDERS, INBOX, todayIso, parseDate, loadFolders, findFolder, folderOf, parseField, applyFields,
   itemState, itemFlags, itemOrder, folderCounts, folderItems, moveToFolder, linkItem, editItem, parseFieldSpec, addFolder, slug,
-  loadSessionFolders, sessionFolderState, folderSessions, moveSessionToFolder,
+  loadSessionFolders, sessionFolderState, folderSessions, moveSessionToFolder, attachItem,
 };

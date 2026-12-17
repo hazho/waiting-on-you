@@ -365,6 +365,23 @@ def permission_text(payload: dict) -> str:
     return (f"{name}: {what}" if what else str(name))[:300]
 
 
+def relocate_session(home: Path, session: dict, cwd: str, now: str) -> bool:
+    """A session started again (resumed) in another folder takes the project, root and label of that folder.
+
+    Only SessionStart does this: later events carry the folder the agent has moved to with `cd` inside a turn,
+    which is not where the session runs. Its needs keep their own project."""
+    if path_key(cwd) == path_key(session.get("cwd") or ""):
+        return False
+    proj = find_project(load_config(home), cwd)
+    before = f"{session.get('project', '?')} ({session.get('cwd', '?')})"
+    session.update({"project": proj["name"], "root": clean_path(proj["root"]), "cwd": clean_path(cwd),
+                    "label": session_label(proj, cwd)})
+    history = session.get("history") if isinstance(session.get("history"), list) else []
+    history.append({"at": now, "what": f"resumed in {clean_path(cwd)}, project {proj['name']} (was {before})"})
+    session["history"] = history[-20:]
+    return True
+
+
 def handle_hook(payload: dict, home: Path, env=None, tool: str = "claude-code") -> dict | None:
     """Apply one hook event (Claude Code or Codex) to its session file. Returns the session written."""
     env = os.environ if env is None else env
@@ -375,7 +392,8 @@ def handle_hook(payload: dict, home: Path, env=None, tool: str = "claude-code") 
     now = utc_now()
     cwd = payload.get("cwd") or os.getcwd()
     session = read_json(session_path(home, sid))
-    if not isinstance(session, dict):
+    known = isinstance(session, dict)
+    if not known:
         proj = find_project(load_config(home), cwd)
         session = {
             "id": sid,
@@ -396,6 +414,8 @@ def handle_hook(payload: dict, home: Path, env=None, tool: str = "claude-code") 
     if event == "SessionStart":
         if payload.get("source") != "compact":
             set_state(session, "waiting", now)
+            if known and payload.get("cwd"):
+                relocate_session(home, session, cwd, now)
         env_file = env.get("CLAUDE_ENV_FILE")
         if env_file:  # later shell commands of this session see WAITING_ON_YOU_SESSION
             try:
@@ -744,9 +764,12 @@ def link_item(home: Path, ref: str, depends_on=(), related_to=(), remove: bool =
 
 
 def edit_item(home: Path, ref: str, due: str | None = None, priority: str | None = None, title: str | None = None,
-              by: str | None = None, project: str | None = None, note: str | None = None) -> dict:
-    """Change a need's due date ('none' clears it), priority, title or note."""
+              by: str | None = None, project: str | None = None, note: str | None = None,
+              session: str | None = None) -> dict:
+    """Change a need's due date ('none' clears it), priority, title, note, or the session it belongs to."""
     item, where = find_any_item(home, ref, project)
+    if session is not None:
+        item["session"] = find_session(home, session)["id"]
     if note is not None:
         item["note"] = str(note)
     if priority is not None:
@@ -1390,7 +1413,7 @@ def cmd_link(args, home: Path) -> int:
 
 def cmd_edit(args, home: Path) -> int:
     item = edit_item(home, args.ref, due=args.due, priority=args.priority, title=args.title, by=args.by,
-                     project=args.project)
+                     project=args.project, session=args.session)
     print(f"{item['id']}: {item['title']} (priority {item.get('priority') or 'normal'}"
           + (f", due {item['due']}" if item.get("due") else "") + ")")
     return 0
@@ -1693,11 +1716,12 @@ def build_parser() -> argparse.ArgumentParser:
     ln.add_argument("--project")
     ln.add_argument("--by")
 
-    ed = sub.add_parser("edit", help="change a need's due date, priority or title")
+    ed = sub.add_parser("edit", help="change a need's due date, priority, title, or session")
     ed.add_argument("ref")
     ed.add_argument("--due", help="YYYY-MM-DD, tomorrow, 3d, 2w, or none")
     ed.add_argument("--priority", choices=PRIORITIES)
     ed.add_argument("--title")
+    ed.add_argument("--session", help="attach the need to this session (id or a unique start of it)")
     ed.add_argument("--project")
     ed.add_argument("--by")
 

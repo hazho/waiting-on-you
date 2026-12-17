@@ -657,6 +657,38 @@ async function openSession(s, prompt) {
   return undefined;
 }
 
+// A new Claude Code chat in a project's folder, with text typed in. When the folder is not this window's,
+// the text is copied and the folder can be opened in a new window. intro: why, e.g. '"X" has no session.'
+async function newChat(root, prompt, intro) {
+  if (prompt) await vscode.env.clipboard.writeText(prompt);
+  const here = !root || (vscode.workspace.workspaceFolders || []).some((f) => m.pathKey(f.uri.fsPath) === m.pathKey(root));
+  if (here) {
+    try {
+      await vscode.commands.executeCommand('claude-vscode.editor.open', undefined, prompt || undefined);
+      return;
+    } catch { /* fall through to the notice */ }
+    vscode.window.showInformationMessage(`Waiting On You: ${prompt ? 'the text is copied. ' : ''}Start a Claude Code chat${prompt ? ' and paste it' : ''}.`);
+    return;
+  }
+  const pick = await vscode.window.showInformationMessage(
+    `${intro} ${prompt ? 'The text for the agent is copied. ' : ''}Open ${m.cleanPath(root)} and ${prompt ? 'paste it into' : 'start'} a new chat.`,
+    'Open its folder');
+  if (pick === 'Open its folder') await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(root), { forceNewWindow: true });
+}
+
+// The folder of a project: from the view, else from config.json.
+function projectRootOf(p, project) {
+  return (p && p.root) || ((p && p.conf) || findConf(project) || {}).root || '';
+}
+
+// The sessions of a project that are not closed, newest first.
+function projectSessions(project) {
+  return m.readDir(path.join(storeHome(), 'sessions'))
+    .filter((s) => s.id && s.project === project && m.effectiveState(s) !== 'closed')
+    .sort((a, b) => m.parseIso(b.updated) - m.parseIso(a.updated))
+    .slice(0, 15);
+}
+
 function execFileP(cmd, args, timeout) {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { timeout, windowsHide: true }, (err, stdout, stderr) => {
@@ -979,19 +1011,7 @@ function activate(context) {
       if (pick) await openSession(pick, prompt);
       return;
     }
-    await vscode.env.clipboard.writeText(prompt);
-    const here = (vscode.workspace.workspaceFolders || []).some((f) => m.pathKey(f.uri.fsPath) === m.pathKey(root));
-    if (here) {
-      try {
-        await vscode.commands.executeCommand('claude-vscode.editor.open', undefined, prompt);
-        return;
-      } catch { /* fall through to the notice */ }
-      vscode.window.showInformationMessage('Waiting On You: the request is copied. Start a Claude Code chat and paste it.');
-      return;
-    }
-    const pick = await vscode.window.showInformationMessage(
-      `${p.name} has no agent chat. The request for the agent is copied; open ${m.cleanPath(root)} and paste it into a new chat.`, 'Open its folder');
-    if (pick === 'Open its folder') await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(root), { forceNewWindow: true });
+    await newChat(root, prompt, `${p.name} has no agent chat.`);
   };
   const setUpDocs = async (node) => {
     const groups = {};
@@ -1057,14 +1077,28 @@ function activate(context) {
   reg('waitingOnYou.showItem', (node) => node && node.it && showPreview('item', node.it.id));
   reg('waitingOnYou.openSession', (node) => node && node.e && openSession(node.e.session));
   reg('waitingOnYou.copySessionId', (node) => node && node.e && copyResume(node.e.session));
+  // A need with no session: start a chat in its project's folder, or attach it to a session of its project.
+  const replyNoSession = async (node) => {
+    const it = node.it;
+    const prompt = `Re "${it.title}" (${it.key || it.id}): `;
+    const root = projectRootOf(node.p, it.project);
+    const items = [{ label: '$(comment-discussion) Start a new chat', description: root ? m.cleanPath(root) : 'in this window', id: 'new' }];
+    for (const s of projectSessions(it.project)) {
+      items.push({ label: `$(link) Attach to ${sessionTitle(s)}`, description: `${STATE_TEXT[m.effectiveState(s)] || ''} ${m.age(s.updated)}`, detail: 'and reply there', s });
+    }
+    const pick = await vscode.window.showQuickPick(items, { placeHolder: `"${it.title}" has no session: start a chat, or attach it to a session of ${it.project || 'its project'}` });
+    if (!pick) return;
+    if (pick.id === 'new') { await newChat(root, prompt, `"${it.title}" has no session.`); return; }
+    try { m.attachItem(storeHome(), it.id, pick.s.id); } catch (err) { vscode.window.showErrorMessage(`Waiting On You: ${err.message}`); return; }
+    refresh();
+    await openSession(pick.s, prompt);
+  };
   reg('waitingOnYou.reply', (node) => {
     if (!node || !node.it) return undefined;
-    if (!node.e.session.id) {
-      vscode.window.showInformationMessage('Waiting On You: this need has no session. Answer the agent in any session.');
-      return undefined;
-    }
+    if (!node.e.session.id) return replyNoSession(node);
     return openSession(node.e.session, `Re "${node.it.title}" (${node.it.key || node.it.id}): `);
   });
+  reg('waitingOnYou.newChat', (node) => node && node.p && newChat(projectRootOf(node.p, node.p.name), '', `${node.p.name} is not this window's folder.`));
   reg('waitingOnYou.done', (node) => resolveNode(node, 'done', false));
   reg('waitingOnYou.doneWithNote', (node) => resolveNode(node, 'done', true));
   reg('waitingOnYou.dismiss', (node) => resolveNode(node, 'dismissed', true));
