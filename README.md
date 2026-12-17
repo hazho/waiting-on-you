@@ -105,7 +105,7 @@ The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` know
 | `setup claude-code\|codex [--remove] [--dry-run]` | connect an agent tool |
 | `doctor` | check the store, the hook script and each tool's hooks |
 
-In VS Code: click a session to read its last message; the open icon opens it in Claude Code; **Reply** opens it with "Re ..." typed in; **Done**, **Dismiss** and **Undo** on each need. Codex sessions get their `codex resume` command copied. **Reply** on a need with no session offers a new chat in its project's folder (in a new window when that folder is not open here), or attaches the need to one of the project's sessions. A project row has **Start a chat in this project**.
+In VS Code: click a session to read its last message; the open icon opens it in Claude Code; **Reply** opens it with "Re ..." typed in; **Done**, **Dismiss** and **Undo** on each need. Codex sessions get their `codex resume` command copied. **Reply** on a need with no session offers a new chat in its project's folder with "Re ..." typed in (when that folder is not open in this window, the text is copied and the folder can be opened in a new window), or attaches the need to one of the project's sessions. A project row has **Start a chat in this project**.
 
 A chat resumed in another folder (after you moved a project, for example) moves to that folder's project when it starts again. Its needs keep their project.
 
@@ -136,7 +136,7 @@ waiting-on-you move-session a1b2c3d4 delayed --set delayed_to=2w --note "after t
 waiting-on-you move-session a1b2c3d4 inbox
 ```
 
-In VS Code, the sidebar has three sections: **Waiting On You**, **Folders (categories)** (each folder with its sessions and needs) and **Project Docs**. Right-click a need and pick **Add to folder...** (or Delay, Archive), or right-click a session and pick **Add session to folder...**. One form opens: pick a row to change it (the folder, its own fields, marked `*` when required, then the note, priority, due date and links), then **Save**. Restore takes a need or a session out of its folder.
+In VS Code, the sidebar has three sections: **Waiting On You**, **Folders (categories)** (each folder with its sessions and needs) and **Project Docs**. Right-click a need and pick **Add to folder...** (or Delay, Archive), or right-click a session and pick **Add session to folder...**. One form opens: pick a row to change it (the folder, its own fields, marked `*` when required, then the note, priority, due date and links), then **Save**. **Restore to inbox** takes a need out of its folder; **Take session out of its folder** does the same for a session and its open needs. Undo after the form puts back the folder and the values it changed.
 
 ## Appearance (VS Code)
 

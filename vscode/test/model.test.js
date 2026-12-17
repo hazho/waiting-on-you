@@ -210,6 +210,32 @@ test('attach a need to a session', () => {
   assert.strictEqual(m.attachItem(home, 'gone', 's1'), null);
 });
 
+test('0.3.0 review fixes: hand edits do not break the view or get overwritten', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-'));
+  const now = m.isoNow();
+  const put = (rel, obj) => { fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true }); fs.writeFileSync(path.join(home, rel), JSON.stringify(obj)); };
+  const cfg = path.join(home, 'config.json');
+  put('config.json', { projects: [null, 'x', { name: 'P', root: '/p' }] });
+  put('sessions/s1.json', { id: 's1', project: 'P', root: '/p', cwd: '/p', label: 'main', state: 'waiting', since: now, updated: now });
+  put('session-folders/s1.json', { session: 's1', folder: ['x'], fields: [1] });
+  put('session-folders/b.json', { session: 's2', folder: 'delayed', fields: { delayed: ['x'] } });
+  put('session-folders/c.json', { folder: 'delayed' });
+  let view = m.buildView(path.join(home));
+  assert.deepStrictEqual(view.projects.map((p) => p.name), ['P']);
+  assert.strictEqual(view.projects[0].sessions[0].folder, '');
+  assert.deepStrictEqual(m.summarize(view).folders.delayed, [0, 0, 1]);
+  const { record } = m.moveSessionToFolder(home, 's1', 'delayed', { delayed_to: '2999-01-01' });
+  assert.deepStrictEqual(record.fields, { delayed: { delayed_to: '2999-01-01' } });
+  fs.writeFileSync(cfg, '{"projects": null}');
+  view = m.buildView(home);
+  assert.strictEqual(view.confs.length, 0);
+  fs.writeFileSync(cfg, '{"projects": {"a": 1}}');
+  assert.throws(() => m.setDocsReminder(home, 'P', '/p', false), /not a list/);
+  assert.throws(() => m.addFolder(home, { name: 'X' }), /not a list/);
+  assert.strictEqual(fs.readFileSync(cfg, 'utf8'), '{"projects": {"a": 1}}');
+  assert.deepStrictEqual(m.projectConfs({ projects: {} }), []);
+});
+
 test('project docs reminder', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-'));
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');

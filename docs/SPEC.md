@@ -46,6 +46,7 @@ File names are the id with every character outside `A-Za-z0-9_.-` replaced by `_
 }
 ```
 
+- `projects` entries that are not objects are skipped by readers (a hand edit can leave one); `"projects": null` reads as empty. A writer refuses a `projects` value that is neither a list nor null, so it never replaces one.
 - A session belongs to the project with the deepest `root` that holds its folder. With no match, its folder's name is the project and the folder is the root.
 - `docs`: label to glob, relative to `root` (`*` one level, `**` any depth). Viewers list the newest files first.
 - `docs_reminder`: `false` stops the "add project docs" reminder for a project without `docs` (view rule 8).
@@ -132,8 +133,8 @@ The folder a whole session is in. Only `waiting-on-you move-session` and the ext
 | Field | Meaning |
 |---|---|
 | `session` | the session id (a record without one is skipped) |
-| `folder` | the folder id; empty means no folder (the session was taken out again) |
-| `fields` | the values for each folder the session has been in, as for a need |
+| `folder` | the folder id; empty means no folder (the session was taken out again). A value that is not text reads as empty |
+| `fields` | the values for each folder the session has been in, as for a need. A value that is not an object reads as empty |
 | `note` | optional text |
 | `updated`, `history` | when it last moved, and a list of `{ "at": time, "what": text }` |
 

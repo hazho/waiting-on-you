@@ -181,7 +181,7 @@ function reminderNode(p, r, where = 'tree') {
 
 function flatChildren(p, where) {
   const out = (p.reminders || []).map((r) => reminderNode(p, r, where));
-  for (const e of p.sessions) if (e.state === 'permission') out.push(sessionNode(p, e, where));
+  for (const e of p.sessions) if (e.state === 'permission' || e.back) out.push(sessionNode(p, e, where));
   for (const e of p.sessions) for (const it of e.items) out.push(itemNode(p, e, it, where));
   return out;
 }
@@ -495,7 +495,7 @@ class DocsProvider {
   getChildren(node) {
     if (!node) {
       const cfg = m.readJson(path.join(storeHome(), 'config.json')) || {};
-      const confs = (cfg.projects || []).filter((p) => p.docs && Object.keys(p.docs).length);
+      const confs = m.projectConfs(cfg).filter((p) => p.docs && typeof p.docs === 'object' && Object.keys(p.docs).length);
       if (!confs.length) return [];
       return confs.map((conf) => {
         const ti = new vscode.TreeItem(conf.name, vscode.TreeItemCollapsibleState.Expanded);
@@ -533,7 +533,7 @@ class DocsProvider {
 
 function findConf(name) {
   const cfg = m.readJson(path.join(storeHome(), 'config.json')) || {};
-  return (cfg.projects || []).find((p) => p.name === name);
+  return m.projectConfs(cfg).find((p) => p.name === name);
 }
 
 function sessionMarkdown(id) {
@@ -863,12 +863,16 @@ function activate(context) {
     refresh();
   };
 
-  const afterMove = async (moved, previous, label) => {
+  // restore: the values the form changed, as they were before (Undo puts them back too).
+  const afterMove = async (moved, previous, label, restore) => {
     refresh();
     if (!moved) { vscode.window.showWarningMessage('Waiting On You: this need is gone from the store.'); return; }
     const pick = await vscode.window.showInformationMessage(`Waiting On You: ${label}: ${moved.title}`, 'Undo');
     if (pick !== 'Undo') return;
-    try { m.moveToFolder(storeHome(), moved.id, previous || m.INBOX, {}); } catch (err) { vscode.window.showErrorMessage(`Waiting On You: ${err.message}`); }
+    try {
+      m.moveToFolder(storeHome(), moved.id, previous || m.INBOX, {});
+      if (restore && Object.keys(restore).length) m.editItem(storeHome(), moved.id, restore);
+    } catch (err) { vscode.window.showErrorMessage(`Waiting On You: ${err.message}`); }
     refresh();
   };
   // A need into a folder through the form (Inbox needs no form); Delay and Archive open it preset to their folder.
@@ -885,9 +889,12 @@ function activate(context) {
         basic: { note: it.note || '', priority: it.priority || 'normal', due: it.due || '', depends_on: it.depends_on || [], related_to: it.related_to || [] },
       });
       if (!result) return;
+      const before = { note: it.note || '', priority: it.priority || 'normal', due: it.due || '', depends_on: it.depends_on || [], related_to: it.related_to || [] };
+      const restore = {};
+      for (const k of Object.keys(result.changes)) restore[k] = before[k];
       const moved = m.moveToFolder(storeHome(), it.id, result.folder.id, result.values);
       if (moved && Object.keys(result.changes).length) m.editItem(storeHome(), it.id, result.changes);
-      await afterMove(moved, previous, `moved to ${result.folder.name}`);
+      await afterMove(moved, previous, `moved to ${result.folder.name}`, restore);
     } catch (err) {
       vscode.window.showErrorMessage(`Waiting On You: ${err.message}`);
     }

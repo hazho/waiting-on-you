@@ -420,9 +420,15 @@ function attachItem(home, id, sessionId, by = 'you') {
 function sessionFolderFile(home, sid) { return path.join(home, 'session-folders', `${safeName(sid)}.json`); }
 
 // session id -> its folder record ({ session, folder, fields, note, history }); hooks never write these.
+// A record without a session id is skipped; a `folder` that is not text, or `fields` that are not an object, read as empty.
 function loadSessionFolders(home) {
   const out = new Map();
-  for (const r of readDir(path.join(home, 'session-folders'))) if (typeof r.session === 'string' && r.session) out.set(r.session, r);
+  for (const r of readDir(path.join(home, 'session-folders'))) {
+    if (typeof r.session !== 'string' || !r.session) continue;
+    if (typeof r.folder !== 'string') r.folder = '';
+    if (!r.fields || typeof r.fields !== 'object' || Array.isArray(r.fields)) r.fields = {};
+    out.set(r.session, r);
+  }
   return out;
 }
 
@@ -434,7 +440,8 @@ function sessionFolderState(record, foldersById, today) {
   if (!folder) return [true, false];
   if (folder.resolves) return [false, false];
   if (folder.until) {
-    const when = ((record.fields || {})[fid] || {})[folder.until] || '';
+    const values = (record.fields || {})[fid];
+    const when = values && typeof values === 'object' && !Array.isArray(values) ? String(values[folder.until] || '') : '';
     return !when || when <= today ? [true, true] : [false, false];
   }
   return [folder.counts !== false, false];
@@ -468,7 +475,8 @@ function moveSessionToFolder(home, sessionId, folderRef, values, { note, priorit
   if (!record || typeof record !== 'object' || Array.isArray(record)) record = { session: sid, folder: '', fields: {}, note: '', history: [] };
   if (!record.fields || typeof record.fields !== 'object' || Array.isArray(record.fields)) record.fields = {};
   let shared = null;
-  if (folder) shared = record.fields[folder.id] = applyFields(folder, record.fields[folder.id], values, today);
+  const current = folder ? record.fields[folder.id] : null;
+  if (folder) shared = record.fields[folder.id] = applyFields(folder, current && typeof current === 'object' && !Array.isArray(current) ? current : undefined, values, today);
   const changes = {};
   if (note !== undefined && note !== null) changes.note = String(note);
   if (priority) changes.priority = priority;
@@ -519,12 +527,26 @@ function docsReminders(entry, conf) {
   return [{ id: `docs:${entry.name}`, kind: 'docs', title: `Add project docs for ${entry.name}`, project: entry.name, root: entry.root || '' }];
 }
 
+// The usable project entries of config.json: objects (anything else, from a hand edit, is skipped).
+function projectConfs(cfg) {
+  return (cfg && Array.isArray(cfg.projects) ? cfg.projects : []).filter((p) => p && typeof p === 'object' && !Array.isArray(p));
+}
+
+// config.json for a writer: refuses a file that is not a JSON object or whose "projects" is not a list.
+function configForWrite(file) {
+  const cfg = readJsonStrict(file) || {};
+  if (typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error(`${file} is not a JSON object; fix it first (nothing was changed)`);
+  if (cfg.projects !== undefined && cfg.projects !== null && !Array.isArray(cfg.projects)) {
+    throw new Error(`${file}: "projects" is not a list; fix it first (nothing was changed)`);
+  }
+  if (!Array.isArray(cfg.projects)) cfg.projects = [];
+  return cfg;
+}
+
 // Changes one project in config.json (made when missing); an unreadable config.json is never overwritten.
 function updateProject(home, name, root, change) {
   const file = path.join(home, 'config.json');
-  const cfg = readJsonStrict(file) || {};
-  if (typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error(`${file} is not a JSON object; fix it first (nothing was changed)`);
-  if (!Array.isArray(cfg.projects)) cfg.projects = [];
+  const cfg = configForWrite(file);
   let proj = cfg.projects.find((x) => x && x.name === name);
   if (!proj) {
     proj = { name, root: cleanPath(root) };
@@ -546,9 +568,7 @@ function setDocsReminder(home, name, root, on) {
 
 function addFolder(home, { name, color = '', icon = 'folder', description = '', counts = true, fields = [] }) {
   const file = path.join(home, 'config.json');
-  const cfg = readJsonStrict(file) || {};
-  if (typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error(`${file} is not a JSON object; fix it first (nothing was changed)`);
-  if (!Array.isArray(cfg.projects)) cfg.projects = [];
+  const cfg = configForWrite(file);
   if (!Array.isArray(cfg.folders)) cfg.folders = [];
   const id = slug(name);
   if (findFolder(loadFolders(cfg), id) || findFolder(loadFolders(cfg), name)) throw new Error(`folder "${name}" exists`);
@@ -561,7 +581,7 @@ function addFolder(home, { name, color = '', icon = 'folder', description = '', 
 
 function buildView(home, { idleHours = 12, now = Date.now(), today = todayIso() } = {}) {
   const cfg = readJson(path.join(home, 'config.json')) || {};
-  const confs = Array.isArray(cfg.projects) ? cfg.projects : [];
+  const confs = projectConfs(cfg);
   const sessions = new Map(readDir(path.join(home, 'sessions')).filter((s) => s.id).map((s) => [s.id, s]));
   const allOpen = readDir(path.join(home, 'items', 'open'));
   const folders = loadFolders(cfg);
@@ -789,5 +809,5 @@ module.exports = {
   reopenItem, installCore, versionOf, colorId, fillTemplate, badgeText, docsReminders, setProjectDocs, setDocsReminder,
   PRIORITIES, BUILTIN_FOLDERS, INBOX, todayIso, parseDate, loadFolders, findFolder, folderOf, parseField, applyFields,
   itemState, itemFlags, itemOrder, folderCounts, folderItems, moveToFolder, linkItem, editItem, parseFieldSpec, addFolder, slug,
-  loadSessionFolders, sessionFolderState, folderSessions, moveSessionToFolder, attachItem,
+  loadSessionFolders, sessionFolderState, folderSessions, moveSessionToFolder, attachItem, projectConfs,
 };

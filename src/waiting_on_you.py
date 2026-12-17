@@ -215,8 +215,19 @@ def load_config(home: Path, strict: bool = False) -> dict:
         if strict and path.exists():
             raise ValueError(f"{path} is not valid JSON; fix it first (nothing was changed)")
         cfg = {}
-    cfg.setdefault("projects", [])
+    projects = cfg.get("projects")
+    if projects is None:
+        cfg["projects"] = []
+    elif not isinstance(projects, list):
+        if strict:
+            raise ValueError(f'{path}: "projects" is not a list; fix it first (nothing was changed)')
+        cfg["projects"] = []
     return cfg
+
+
+def project_confs(cfg: dict) -> list:
+    """The usable project entries of config.json: objects (anything else, from a hand edit, is skipped)."""
+    return [p for p in cfg.get("projects") or [] if isinstance(p, dict)]
 
 
 def save_config(home: Path, cfg: dict) -> None:
@@ -227,9 +238,9 @@ def save_config(home: Path, cfg: dict) -> None:
 def find_project(cfg: dict, cwd: str) -> dict:
     """The configured project whose root holds cwd (the deepest one), else cwd itself."""
     best = None
-    for proj in cfg.get("projects", []):
+    for proj in project_confs(cfg):
         root = proj.get("root")
-        if root and is_under(cwd, root):
+        if root and isinstance(root, str) and is_under(cwd, root):
             if best is None or len(path_key(root)) > len(path_key(best["root"])):
                 best = proj
     if best:
@@ -276,6 +287,8 @@ def load_sessions(home: Path) -> dict:
 
 def find_session(home: Path, ref: str) -> dict:
     """A session by its id or by a unique start of its id."""
+    if not (ref or "").strip():
+        raise LookupError("no session id given")
     sessions = load_sessions(home)
     if ref in sessions:
         return sessions[ref]
@@ -415,7 +428,10 @@ def handle_hook(payload: dict, home: Path, env=None, tool: str = "claude-code") 
         if payload.get("source") != "compact":
             set_state(session, "waiting", now)
             if known and payload.get("cwd"):
-                relocate_session(home, session, cwd, now)
+                try:
+                    relocate_session(home, session, cwd, now)
+                except Exception as exc:  # the rest of the event (state, env file, write) must still happen
+                    log_hook_error(home, exc)
         env_file = env.get("CLAUDE_ENV_FILE")
         if env_file:  # later shell commands of this session see WAITING_ON_YOU_SESSION
             try:
@@ -499,6 +515,10 @@ def add_item(home: Path, *, kind: str, title: str, detail: str = "", refs=(), ke
         project = (s or {}).get("project") or find_project(load_config(home), cwd)["name"]
     now = utc_now()
     existing = find_item(home, key, "open", project) if key else None
+    if key and existing is None and session:
+        # the session may have moved to another project (resumed elsewhere) while its need kept the old one
+        same = [it for it in load_items(home, "open") if it.get("key") == key and it.get("session") == session]
+        existing = max(same, key=lambda it: parse_iso(it.get("updated"))) if same else None
     if folder and folder.strip().lower() != INBOX:
         target = find_folder(load_folders(load_config(home)), folder)
         if target is None:
@@ -797,8 +817,18 @@ def session_folder_path(home: Path, sid: str) -> Path:
 
 
 def load_session_folders(home: Path) -> dict:
-    """session id -> its folder record ({session, folder, fields, note, history})."""
-    return {m["session"]: m for m in read_dir(home / "session-folders") if isinstance(m.get("session"), str) and m["session"]}
+    """session id -> its folder record ({session, folder, fields, note, history}). A record without a session
+    id is skipped; a `folder` that is not text, or `fields` that are not an object, read as empty."""
+    out = {}
+    for m in read_dir(home / "session-folders"):
+        if not isinstance(m.get("session"), str) or not m["session"]:
+            continue
+        if not isinstance(m.get("folder"), str):
+            m["folder"] = ""
+        if not isinstance(m.get("fields"), dict):
+            m["fields"] = {}
+        out[m["session"]] = m
+    return out
 
 
 def session_folder_state(record: dict | None, folders_by_id: dict, today: str):
@@ -812,7 +842,8 @@ def session_folder_state(record: dict | None, folders_by_id: dict, today: str):
         return False, False
     until = folder.get("until")
     if until:
-        when = ((record.get("fields") or {}).get(fid) or {}).get(until) or ""
+        values = (record.get("fields") or {}).get(fid)
+        when = str(values.get(until) or "") if isinstance(values, dict) else ""
         return (True, True) if not when or when <= today else (False, False)
     return folder.get("counts", True) is not False, False
 
@@ -839,7 +870,8 @@ def move_session(home: Path, session_ref: str, folder_ref: str | None, values: d
         record["fields"] = {}
     shared = None
     if folder:  # checks the values once, before anything is written; every need then gets the same values
-        shared = record["fields"][folder["id"]] = apply_fields(folder, record["fields"].get(folder["id"]), values, today)
+        current = record["fields"].get(folder["id"])
+        shared = record["fields"][folder["id"]] = apply_fields(folder, current if isinstance(current, dict) else None, values, today)
     moved = []
     for it in load_items(home, "open"):
         if it.get("session") == sid:
@@ -1032,7 +1064,7 @@ def build_view(home: Path, show_all: bool = False, project_filter: str | None = 
 
     def project_entry(name: str, root: str = "") -> dict:
         if name not in projects:
-            conf = next((p for p in cfg["projects"] if p.get("name") == name), None)
+            conf = next((p for p in project_confs(cfg) if p.get("name") == name), None)
             projects[name] = {"name": name, "root": (conf or {}).get("root") or root, "sessions": [], "count": 0}
         return projects[name]
 
@@ -1066,7 +1098,7 @@ def build_view(home: Path, show_all: bool = False, project_filter: str | None = 
         entry["sessions"].sort(key=lambda x: (order.get(x["state"], 5), -len(x["items"]),
                                               -parse_iso(x["session"].get("updated"))))
     for entry in projects.values():
-        entry["reminders"] = docs_reminders(entry, next((c for c in cfg["projects"] if c.get("name") == entry["name"]), None))
+        entry["reminders"] = docs_reminders(entry, next((c for c in project_confs(cfg) if c.get("name") == entry["name"]), None))
     plist = sorted(projects.values(), key=lambda p: (-p["count"], p["name"].lower()))
     if project_filter:
         plist = [p for p in plist if p["name"].lower() == project_filter.lower()]
@@ -1156,7 +1188,7 @@ def item_marks(item: dict, view: dict) -> str:
 
 
 def render_markdown(view: dict, cfg: dict) -> str:
-    projects_conf = {p.get("name"): p for p in cfg.get("projects", [])}
+    projects_conf = {p.get("name"): p for p in project_confs(cfg)}
     out = [f"# {NAME}: {view['count']} waiting", "", f"Made {view['generated']} by `waiting-on-you md`.", ""]
     for p in view["projects"]:
         out += [f"## {p['name']} ({p['count']})", ""]
@@ -1330,13 +1362,18 @@ def cmd_hook(args, home: Path) -> int:
         if isinstance(payload, dict):
             handle_hook(payload, home, tool=args.tool)
     except Exception as exc:  # a hook must never fail or block a session
-        try:
-            home.mkdir(parents=True, exist_ok=True)
-            with open(home / "hook-errors.log", "a", encoding="utf-8") as f:
-                f.write(f"{utc_now()} {type(exc).__name__}: {exc}\n")
-        except Exception:
-            pass
+        log_hook_error(home, exc)
     return 0
+
+
+def log_hook_error(home: Path, exc: Exception) -> None:
+    """One line in hook-errors.log; never raises."""
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+        with open(home / "hook-errors.log", "a", encoding="utf-8") as f:
+            f.write(f"{utc_now()} {type(exc).__name__}: {exc}\n")
+    except Exception:
+        pass
 
 
 def read_detail(value: str | None) -> str:
@@ -1387,10 +1424,13 @@ def cmd_move(args, home: Path) -> int:
         values["delayed_to"] = args.to
     if getattr(args, "reason", None):
         values["reason"] = args.reason
+    due = getattr(args, "due", None)
+    if due is not None:  # checked before any need is written
+        due = "none" if due.strip().lower() in ("", "none") else parse_date(due)
     for ref in args.ref:
         item = move_item(home, ref, args.folder, values, by=args.by, project=args.project)
-        if getattr(args, "note", None) is not None or getattr(args, "priority", None) or getattr(args, "due", None):
-            item = edit_item(home, item["id"], due=getattr(args, "due", None), priority=getattr(args, "priority", None),
+        if getattr(args, "note", None) is not None or getattr(args, "priority", None) or due is not None:
+            item = edit_item(home, item["id"], due=due, priority=getattr(args, "priority", None),
                              note=getattr(args, "note", None), by=args.by)
         print(f"{item['id']} -> {item.get('folder') or 'inbox'}: {item['title']}")
     return 0
@@ -1582,12 +1622,12 @@ def cmd_label(args, home: Path) -> int:
 def cmd_project(args, home: Path) -> int:
     cfg = load_config(home, strict=args.action != "list")
     if args.action == "list":
-        for p in cfg["projects"]:
-            print(f"{p['name']}: {p['root']}  docs={len(p.get('docs', {}))} links={len(p.get('links', []))}")
+        for p in project_confs(cfg):
+            print(f"{p.get('name', '?')}: {p.get('root', '?')}  docs={len(p.get('docs') or {})} links={len(p.get('links') or [])}")
         return 0
     if not args.name or not args.root:
         raise ValueError("project add needs NAME and ROOT")
-    proj = next((p for p in cfg["projects"] if p.get("name") == args.name), None)
+    proj = next((p for p in project_confs(cfg) if p.get("name") == args.name), None)
     if proj is None:
         proj = {"name": args.name}
         cfg["projects"].append(proj)

@@ -5,9 +5,16 @@
 - Put a need or a whole session in a folder through one form (#8). VS Code: **Add to folder...** on a need (Delay and Archive open the same form) and **Add session to folder...** on a session. The form lists Save, the folder, the folder's own fields (`*` when required) and the basic values: note, priority, due date and, for a need, its "depends on" and "related to" links. Pick a row to change it; Save says what is missing.
 - A whole session in a folder: every open need of it moves there with the same values. An idle session in Delayed leaves the list until its date, then comes back (even when it has been idle for long); in Done or Archived it stays out. The Folders section lists the sessions in each folder, with **Take session out of its folder**. A need the agent adds later still arrives in the inbox.
 - CLI: `move-session SESSION FOLDER [--set K=V] [--note] [--priority] [--due]`, and `move` takes `--note`, `--priority` and `--due`. `list --folder` and `folder list` show the sessions in a folder.
-- **Reply** on a need with no session no longer ends in a notice (#13): it offers a new Claude Code chat in the project's folder with "Re ..." typed in (in a new window when that folder is not open here), or attaches the need to one of the project's open sessions and replies there. New: **Start a chat in this project** on project rows and "no session" rows. CLI: `edit KEY --session SESSION`.
+- **Reply** on a need with no session no longer ends in a notice (#13): it offers a new Claude Code chat in the project's folder with "Re ..." typed in (when that folder is not open in this window, the text is copied and the folder can be opened in a new window), or attaches the need to one of the project's open sessions and replies there. New: **Start a chat in this project** on project rows and "no session" rows. CLI: `edit KEY --session SESSION`.
 - A chat resumed in another folder takes that folder's project, folder and label when it starts again (#14), with a line in the session's `history`. Only SessionStart does this: later events carry the folder the agent moved to with `cd`. Its needs keep their project.
 - Store format 1.2 (`docs/SPEC.md`): `session-folders/<session id>.json`, never written by hooks; a session's `history`. Version 1 and 1.1 stores need no change.
+- Fixes from the 0.3.0 review (#20):
+  - `move --due` checks the date before it writes any need.
+  - `add --key` from a resumed session updates its open need instead of adding a copy.
+  - A `"projects"` entry in config.json that is not an object is skipped, and a writer refuses a `"projects"` that is not a list. A resumed session's SessionStart is still written when its project cannot be worked out.
+  - Hand-edited session-folder records cannot break `list`, `count`, `watch` or `md`.
+  - An empty session id is refused.
+  - In VS Code, Undo after the form also puts back the note, priority, due date and links it changed, and a session back from Delayed shows in every layout.
 
 ## 0.2.2
 

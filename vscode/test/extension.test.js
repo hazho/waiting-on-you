@@ -28,7 +28,7 @@ const Uri = {
 };
 const disposable = { dispose() {} };
 // Answers for quick picks and input boxes, in order: each is a function of what was shown.
-const answers = { pick: [], input: [] };
+const answers = { pick: [], input: [], info: [] };
 const errors = [];
 const executed = []; // [command id, ...arguments] for each executeCommand
 const copied = [];
@@ -43,7 +43,7 @@ const vscode = {
     createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
     createOutputChannel: () => ({ appendLine() {}, show() {}, dispose() {} }),
     registerFileDecorationProvider: (p) => { trees.decorations = p; return disposable; },
-    showInformationMessage: () => Promise.resolve(undefined),
+    showInformationMessage: (text, ...buttons) => Promise.resolve(answers.info.length ? answers.info.shift()(text, buttons) : undefined),
     showWarningMessage: () => Promise.resolve(undefined),
     showErrorMessage: (text) => { errors.push(text); return Promise.resolve(undefined); },
     showQuickPick: (items, opts) => Promise.resolve(answers.pick.length ? answers.pick.shift()(items, opts) : undefined),
@@ -203,6 +203,26 @@ test('the extension activates and draws every view', async () => {
     await commands['waitingOnYou.newChat'](walk(trees['waitingOnYou.needs']).find((r) => r.kind === 'project' && r.p.name === 'Shop'));
     assert.strictEqual(executed[0][0], 'claude-vscode.editor.open', 'Start a chat on a project row');
     vscode.workspace.workspaceFolders = [];
+
+    // Undo after the form puts back the folder and the values the form changed.
+    const beforeUndo = read('items/open/i1.json');
+    answers.pick.push(row('vendor'), row('priority'), () => 'low', row('save'));
+    answers.info.push((text, buttons) => { assert.match(text, /moved to Vendor/); return buttons[0]; });
+    await commands['waitingOnYou.moveToFolder'](needRow('i1'));
+    const undone = read('items/open/i1.json');
+    assert.deepStrictEqual([undone.folder, undone.priority], [beforeUndo.folder, beforeUndo.priority], 'Undo restores folder and priority');
+
+    // A session back from Delayed with no needs shows in every layout.
+    write('session-folders/s3.json', { session: 's3', folder: 'delayed', fields: { delayed: { delayed_to: '2000-01-01' } } });
+    await commands['waitingOnYou.refresh']();
+    for (const layout of ['projects/sessions/needs', 'projects/needs', 'needs']) {
+      settings.layout = layout;
+      const s3 = walk(trees['waitingOnYou.needs']).find((r) => r.kind === 'session' && r.e.session.id === 's3');
+      assert.ok(s3, `${layout}: the session back from Delayed is drawn`);
+      assert.match(s3.treeItem.description, /back from Delayed/);
+    }
+    settings.layout = 'projects/sessions/needs';
+    assert.deepStrictEqual(answers, { pick: [], input: [], info: [] }, 'every prepared answer was used');
     assert.deepStrictEqual(errors, [], 'no error was shown');
   } finally {
     for (const s of context.subscriptions) if (s && s.dispose) s.dispose();
