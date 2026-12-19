@@ -780,6 +780,174 @@ class ReviewFixes030(StoreCase):
         self.assertEqual(woy.find_item(self.home, item["id"])["session"], "")
 
 
+class Decisions(StoreCase):
+    """Options with a default; Done and Delayed record a choice; the agent of the need's session is told (#21)."""
+
+    def need(self, key="drop", **kw):
+        kw.setdefault("options", ["keep", "drop"])
+        kw.setdefault("default", "keep")
+        return woy.add_item(self.home, kind="decision", title="Drop the old table?", key=key, session="s1",
+                            cwd=self.root, **kw)[0]
+
+    def signal(self, item, sid="s1"):
+        return woy.read_json(woy.signal_path(self.home, sid, item["id"]))
+
+    def tell(self, sid="s1"):
+        out = io.StringIO()
+        n = woy.tell_agent(self.home, sid, out)
+        return n, out.getvalue()
+
+    def test_options_and_default_on_add(self):
+        self.hook("Stop")
+        it = self.need(options=["keep", " drop  it ", "keep"], default="rename")
+        self.assertEqual((it["options"], it["default"]), (["keep", "drop it", "rename"], "rename"))
+        it = self.need(options=["a", "b"])  # same key: new options; the old default is not one of them any more
+        self.assertEqual((it["options"], it["default"]), (["a", "b"], ""))
+        it = self.need(options=None, default="b")
+        self.assertEqual((it["options"], it["default"]), (["a", "b"], "b"))
+        with self.assertRaises(ValueError):
+            self.need(key="many", options=[str(i) for i in range(woy.MAX_OPTIONS + 1)])
+        self.assertIsNone(woy.find_item(self.home, "many"))
+        plain = woy.add_item(self.home, kind="action", title="No options", session="s1", cwd=self.root)[0]
+        self.assertEqual((plain["options"], plain["default"]), ([], ""))
+        self.assertIn("options: a / b (default)", woy.render_text(woy.build_view(self.home)))
+        # a hand edit: entries that are not text are skipped, a default that is not an option is none
+        self.assertEqual(woy.item_options({"options": ["x", 3, None, "x", ""]}), ["x"])
+        self.assertEqual(woy.item_default({"options": ["x"], "default": "y"}), "")
+
+    def test_done_applies_the_default_and_tells_the_agent(self):
+        self.hook("Stop")
+        it = self.need()
+        done = woy.resolve_item(self.home, "drop", by="you")
+        self.assertEqual((done["choice"]["option"], done["choice"]["how"]), ("keep", "default"))
+        self.assertIn('done by you (option "keep", the default)', done["history"][-1]["what"])
+        sig = self.signal(it)
+        self.assertEqual((sig["event"], sig["pending"], sig["told"], sig["choice"]["option"]), ("done", True, "", "keep"))
+        view = woy.build_view(self.home)
+        self.assertEqual(view["projects"][0]["sessions"][0]["decisions"], 1)
+        self.assertEqual(woy.summarize(view)["projects"][0]["sessions"][0]["decisions"], 1)
+        self.assertIn("(1 to tell the agent)", woy.render_text(view))
+        n, text = self.tell()
+        self.assertEqual(n, 1)
+        self.assertIn('- "Drop the old table?" (drop): done. The user marked it done without choosing, '
+                      'so the default "keep" applies.', text)
+        self.assertEqual((self.signal(it)["pending"], bool(self.signal(it)["told"])), (False, True))
+        self.assertEqual(self.tell(), (0, ""))  # told once
+        self.assertEqual(woy.build_view(self.home)["projects"][0]["sessions"][0]["decisions"], 0)
+
+    def test_an_option_picked_and_the_cli(self):
+        self.hook("Stop")
+        self.need()
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), mock.patch("sys.stderr", new=err):
+            self.assertEqual(woy.main(["done", "drop", "--option", "rename"]), 1)
+        self.assertIn("not an option", err.getvalue())
+        self.assertIsNotNone(woy.find_item(self.home, "drop"))  # nothing was written
+        with self.assertRaises(ValueError):
+            woy.resolve_item(self.home, "drop", "dismissed", option="keep")
+        with self.assertRaises(ValueError):
+            woy.move_item(self.home, "drop", "archived", option="keep")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(woy.main(["done", "drop", "--option", "drop", "--note", "it is unused", "--by", "you"]), 0)
+            self.assertEqual(woy.main(["show", "drop"]), 0)
+            self.assertEqual(woy.main(["list", "--folder", "done"]), 0)
+        self.assertIn('option "drop", chosen', out.getvalue())
+        self.assertIn("options: keep (default) / drop", out.getvalue())
+        self.assertEqual(woy.find_item(self.home, "drop", "resolved")["choice"]["how"], "picked")
+        self.assertIn('(drop): done. The user chose "drop". Note: "it is unused"', self.tell()[1])
+
+    def test_delayed_applies_the_default_for_now(self):
+        self.hook("Stop")
+        it = self.need()
+        moved = woy.move_item(self.home, "drop", "delayed", {"delayed_to": "2999-01-01", "reason": "after the freeze"}, by="you")
+        self.assertEqual(moved["choice"], {"option": "keep", "how": "for-now", "until": "2999-01-01",
+                                           "at": moved["updated"], "by": "you"})
+        self.assertIn('delayed until 2999-01-01. For now (until then, or until the user acts on it) the default "keep" '
+                      'applies. Note: "after the freeze"', self.tell()[1])
+        # back in the list after the agent was told: it is told the earlier answer no longer stands
+        back = woy.move_item(self.home, "drop", "inbox", by="you")
+        self.assertNotIn("choice", back)
+        sig = self.signal(it)
+        self.assertEqual((sig["event"], sig["was"], sig["pending"]), ("reopened", "delayed", True))
+        self.assertIn("back in the user's list", self.tell()[1])
+        # done, then taken back before the agent was told: withdrawn, nothing to tell
+        woy.resolve_item(self.home, "drop", by="you")
+        woy.reopen_item(self.home, "drop", by="you")
+        sig = self.signal(it)
+        self.assertEqual((sig["event"], sig["pending"], sig["told"]), ("reopened", False, ""))
+        self.assertEqual(self.tell(), (0, ""))
+        # delayed with no default: no choice, but the agent is told it is not now
+        woy.add_item(self.home, kind="action", title="Add the key", key="key", session="s1", cwd=self.root)
+        woy.move_item(self.home, "key", "delayed", {"delayed_to": "2999-01-01"}, by="you")
+        self.assertNotIn("choice", woy.find_item(self.home, "key"))
+        self.assertIn("(key): delayed until 2999-01-01. Not now: it comes back to the user on that date.", self.tell()[1])
+
+    def test_dismissed_archived_and_the_agents_own_changes(self):
+        self.hook("Stop")
+        a, b, c = self.need(key="a"), self.need(key="b"), self.need(key="c")
+        woy.resolve_item(self.home, "a", "dismissed", by="you")
+        woy.move_item(self.home, "b", "archived", {"reason": "old"}, by="you")
+        self.assertEqual((self.signal(a)["event"], self.signal(b)["event"]), ("dismissed", "archived"))
+        self.assertNotIn("choice", woy.find_item(self.home, "a", "resolved"))
+        text = self.tell()[1]
+        self.assertIn("(a): dismissed: no longer needed; do nothing more about it.", text)
+        self.assertIn('(b): archived: put away; do nothing more about it. Note: "old"', text)
+        # the session's own agent marks its need done: it knows, so nothing is written for it
+        with mock.patch.dict(os.environ, {"WAITING_ON_YOU_SESSION": "s1"}):
+            woy.resolve_item(self.home, "c")
+        self.assertIsNone(self.signal(c))
+        # a need the agent adds straight into a folder gives it no signal either
+        d = self.need(key="d", folder="delayed", values={"delayed_to": "2999-01-01"})
+        self.assertEqual(d["choice"]["how"], "for-now")
+        self.assertIsNone(self.signal(d))
+        # a need with no session has no agent to tell
+        e = woy.add_item(self.home, kind="action", title="Orphan", session="", project="Proj", cwd=self.root)[0]
+        woy.resolve_item(self.home, e["id"], by="you")
+        self.assertEqual(sorted(p.name for p in (self.home / "signals").iterdir()), ["s1"])
+
+    def test_the_hook_tells_the_agent_on_its_next_prompt(self):
+        self.hook("Stop")
+        self.need()
+        woy.resolve_item(self.home, "drop", by="you")
+
+        def run(event, **extra):
+            payload = json.dumps(dict({"hook_event_name": event, "session_id": "s1", "cwd": self.root}, **extra))
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.dict(os.environ, {"CLAUDE_ENV_FILE": ""}):
+                self.assertEqual(woy.main(["hook", payload]), 0)
+            return out.getvalue()
+
+        self.assertEqual(run("Stop"), "")  # only SessionStart and UserPromptSubmit print
+        text = run("UserPromptSubmit", prompt="go on")
+        self.assertTrue(text.startswith("Waiting On You: the user acted on needs you recorded"))
+        self.assertIn('the default "keep" applies', text)
+        self.assertEqual(run("UserPromptSubmit", prompt="and now"), "")
+        woy.reopen_item(self.home, "drop", by="you")
+        self.assertIn("back in the user's list", run("SessionStart", source="resume"))
+        self.assertFalse((self.home / "hook-errors.log").exists())
+
+    def test_one_message_has_a_limit_and_decisions_shows_the_rest(self):
+        self.hook("Stop")
+        for i in range(woy.MAX_TOLD + 2):
+            woy.resolve_item(self.home, self.need(key=f"k{i}")["id"], by="you")
+        n, text = self.tell()
+        self.assertEqual(n, woy.MAX_TOLD)
+        self.assertIn("(2 more: run `waiting-on-you decisions`.)", text)
+        self.assertLessEqual(len(text), woy.MAX_TOLD_CHARS)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(woy.main(["decisions", "--session", "s1", "--peek"]), 0)
+            self.assertEqual(woy.main(["decisions", "--session", "s1"]), 0)
+            self.assertEqual(woy.main(["decisions", "--session", "s1", "--json"]), 0)
+        self.assertEqual(out.getvalue().count('- "Drop the old table?"'), 4)  # twice the 2 left: peek, then told
+        self.assertTrue(out.getvalue().rstrip().endswith("[]"))
+        self.assertEqual(woy.pending_signals(self.home, "s1"), [])
+        with redirect_stdout(io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), \
+                mock.patch.object(woy, "guess_session", return_value=None):
+            self.assertEqual(woy.main(["decisions"]), 1)
+
+
 class Parity(unittest.TestCase):
     """The fixture the extension's tests read (tests/parity_fixture.py) gives the view the Python side expects."""
 
@@ -789,13 +957,14 @@ class Parity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             expected = parity_fixture.write(Path(tmp))
             self.assertEqual(expected["count"], 7)
-            self.assertEqual(expected["folders"], {"delayed": [2, 1, 2], "done": [1, 0, 0], "archived": [0, 0, 0],
+            self.assertEqual(expected["folders"], {"delayed": [3, 1, 2], "done": [2, 0, 0], "archived": [0, 0, 0],
                                                    "vendor": [1, 0, 0], "someday": [1, 0, 0]})
             states = [e["state"] for e in expected["projects"][0]["sessions"]]
             self.assertEqual(states[0], "permission")
             sessions = {e["id"]: e for p in expected["projects"] for e in p["sessions"]}
             self.assertNotIn("a-idle", sessions)  # idle, delayed to 2999
             self.assertEqual((sessions["b-old"]["folder"], sessions["b-old"]["back"]), ("delayed", True))
+            self.assertEqual(sessions["a-busy"]["decisions"], 3)  # Finished, the default, the delayed one
 
 
 if __name__ == "__main__":

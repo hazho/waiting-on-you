@@ -14,6 +14,17 @@ a key or a login, a review), record it, then go on with other work:
 Use the same --key to update it later. When the user answers, or it is no
 longer needed: `waiting-on-you done <key> --note "<the answer>"`
 (or `waiting-on-you dismiss <key>`).
+
+When the user must choose, give the options, and as --default the one that
+needs no work (for example "keep" or "leave it as it is"):
+
+    waiting-on-you add --kind decision --title "Drop the old orders_v1 table?" \
+      --key drop-orders-v1 --option keep --option drop --default keep
+
+Marking the need done without choosing means the default. Delaying it means the
+default for now. What the user did comes to you in a "Waiting On You:" message
+with your next prompt. To check sooner: `waiting-on-you decisions` (this
+session) or `waiting-on-you show <key>`. Do not act on a need that is still open.
 ```
 
 If you use only the VS Code extension (no `waiting-on-you` command on PATH), write the command as:
@@ -40,4 +51,16 @@ python3 ~/.waiting-on-you/bin/waiting_on_you.py add ...
 - "Yes to drop the old `orders_v1` table?" (approval)
 - "Add the new Stripe key to the staging vault" (action)
 
-One need per thing to do. Put the reasons and options in `--detail`, not in the title.
+One need per thing to do. Put the reasons in `--detail`, not in the title. Put the answers the user can choose from in `--option` (one each, short), and the one that needs no work in `--default`.
+
+## What the user did
+
+| The user | The agent is told | `choice` on the need |
+|---|---|---|
+| marks it done | done; the default applies | `default` |
+| chooses an option | done; the option chosen | `picked` |
+| delays it | delayed until a date; the default applies for now | `for-now` |
+| dismisses or archives it | no longer needed; do nothing | none |
+| brings it back to the list | an earlier answer no longer stands; wait | none |
+
+The Claude Code and Codex hooks give this to the agent on its next prompt (and when a session starts or resumes). Changes the agent makes itself in its own session (`$WAITING_ON_YOU_SESSION`) are not told back to it.

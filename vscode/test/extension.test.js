@@ -52,7 +52,7 @@ const vscode = {
   },
   workspace: {
     getConfiguration: () => ({ get: (k) => settings[k] }),
-    registerTextDocumentContentProvider: () => disposable,
+    registerTextDocumentContentProvider: (scheme, p) => { trees.previews = p; return disposable; },
     onDidChangeConfiguration: () => disposable,
     workspaceFolders: [],
   },
@@ -80,6 +80,7 @@ function walk(provider, node, depth = 0) {
 test('the extension activates and draws every view', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-ext-'));
   process.env.WAITING_ON_YOU_HOME = home;
+  delete process.env.WAITING_ON_YOU_SESSION; // the extension acts for the user: its changes are told to the agents
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const write = (rel, obj) => { fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true }); fs.writeFileSync(path.join(home, rel), JSON.stringify(obj)); };
   write('config.json', { version: 1, projects: [{ name: 'Shop', root: '/w/shop', docs: { Plans: 'plans/*.md' } }],
@@ -222,6 +223,67 @@ test('the extension activates and draws every view', async () => {
       assert.match(s3.treeItem.description, /back from Delayed/);
     }
     settings.layout = 'projects/sessions/needs';
+
+    // Needs with options (#21): the row shows the default; Done records it, and its agent is told.
+    const decision = (id, key, title, options, def) => write(`items/open/${id}.json`, {
+      id, key, project: 'Shop', session: 's1', kind: 'decision', title, options, default: def, created: now, updated: now, status: 'open', history: [],
+    });
+    decision('i7', 'drop-table', 'Drop the table?', ['keep', 'drop'], 'keep');
+    decision('i8', 'port', 'Which port?', ['8080', '9090'], '');
+    decision('i9', 'ship', 'Ship today?', ['wait', 'ship'], 'wait');
+    decision('i10', 'old-api', 'Remove the old API?', ['keep', 'remove'], 'keep');
+    await commands['waitingOnYou.refresh']();
+    assert.match(needRow('i7').treeItem.description, /default: keep/);
+    assert.strictEqual(needRow('i7').treeItem.contextValue, 'item-options');
+    assert.match(needRow('i8').treeItem.description, /2 options/);
+    answers.info.push((text, buttons) => {
+      assert.match(text, /done: Drop the table\? \(option "keep", the default\)\. Its agent is told on its next prompt/);
+      assert.deepStrictEqual(buttons, ['Undo', 'Tell the agent now']);
+      return undefined;
+    });
+    await commands['waitingOnYou.done'](needRow('i7'));
+    assert.strictEqual(read('items/resolved/i7.json').choice.how, 'default');
+    assert.strictEqual(read('signals/s1/i7.json').pending, true);
+    assert.match(sessionRow().treeItem.description, /1 to tell the agent/);
+    // Done on a need with no default asks for its option; "Tell the agent now" opens its session with the answer typed in.
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: '/w/shop' } }];
+    answers.pick.push((items) => { assert.deepStrictEqual(items.map((x) => x.label), ['8080', '9090']); return items[1]; });
+    answers.info.push((text, buttons) => buttons[1]);
+    executed.length = 0;
+    await commands['waitingOnYou.done'](needRow('i8'));
+    const i8 = read('items/resolved/i8.json');
+    assert.deepStrictEqual([i8.choice.option, i8.choice.how], ['9090', 'picked']);
+    assert.deepStrictEqual(executed[0], ['claude-vscode.editor.open', 's1', 'Re "Which port?" (port): I chose "9090".']);
+    vscode.workspace.workspaceFolders = [];
+    // Delay a need with a default: the form says the default applies for now. Then choose another one from Folders.
+    let delayRows = null;
+    answers.pick.push((items) => { delayRows = items; return row('field:delayed_to')(items); }, row('save'));
+    answers.input.push(() => '2999-01-01');
+    await commands['waitingOnYou.delay'](needRow('i9'));
+    assert.match(delayRows[0].description, /for now: wait \(the default\)/);
+    assert.deepStrictEqual([read('items/open/i9.json').choice.how, read('signals/s1/i9.json').event], ['for-now', 'delayed']);
+    const delayedRow = walk(trees['waitingOnYou.folders']).find((r) => r.kind === 'item' && r.it.id === 'i9');
+    assert.strictEqual(delayedRow.treeItem.contextValue, 'fitem-options');
+    assert.match(delayedRow.treeItem.description, /option "wait" for now, the default/);
+    answers.pick.push((items) => items.find((x) => x.option === 'ship'));
+    await commands['waitingOnYou.choose'](delayedRow);
+    const i9 = read('items/resolved/i9.json');
+    assert.deepStrictEqual([i9.choice.option, i9.choice.how], ['ship', 'picked']);
+    // The form to Done has an Option row.
+    let doneRows = null;
+    answers.pick.push(row('done'), (items) => { doneRows = items; return row('option')(items); }, (items) => items.find((x) => x.option === 'remove'), row('save'));
+    await commands['waitingOnYou.moveToFolder'](needRow('i10'));
+    assert.match(doneRows.find((x) => x.id === 'option').description, /keep \(the default\)/);
+    const i10 = read('items/resolved/i10.json');
+    assert.deepStrictEqual([i10.choice.option, i10.choice.how], ['remove', 'picked']);
+    assert.ok(commands['waitingOnYou.choose'], 'waitingOnYou.choose is registered');
+    // The previews show the options, the choice, and what waits to be told to the agent.
+    const preview = (type, id) => trees.previews.provideTextDocumentContent(vscode.Uri.parse(`waiting-on-you:/${type}/${id}.md`));
+    const i7md = preview('item', 'i7');
+    assert.match(i7md, /\*\*Options:\*\* \*\*keep\*\* \(default\) · drop/);
+    assert.match(i7md, /\*\*Choice:\*\* option "keep", the default/);
+    assert.match(i7md, /Its agent is told on its next prompt: done\./);
+    assert.match(preview('session', 's1'), /## To tell the agent \(4\)/);
     assert.deepStrictEqual(answers, { pick: [], input: [], info: [] }, 'every prepared answer was used');
     assert.deepStrictEqual(errors, [], 'no error was shown');
   } finally {

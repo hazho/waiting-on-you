@@ -1,6 +1,6 @@
-# Store format, version 1.2
+# Store format, version 1.3
 
-Version 1.2 adds session folders: a whole session can be put in a folder (`session-folders/`); a session resumed in another folder takes that folder's project (SessionStart). Version 1.1 added folders, per-folder fields, links, due dates and priorities. Every addition is optional, so a version 1 or 1.1 store is a valid 1.2 store.
+Version 1.3 adds options with a default on a need, the choice made when it is done or delayed, and signals that tell the agent what the user did (`signals/`). Version 1.2 added session folders: a whole session can be put in a folder (`session-folders/`); a session resumed in another folder takes that folder's project (SessionStart). Version 1.1 added folders, per-folder fields, links, due dates and priorities. Every addition is optional, so a version 1, 1.1 or 1.2 store is a valid 1.3 store.
 
 Any tool can read and write the store. This page is the contract that `src/waiting_on_you.py` (CLI, hooks) and `vscode/model.js` (the VS Code extension) both follow. A new viewer (another editor, a menu bar app, a web page) needs only this page.
 
@@ -14,6 +14,7 @@ sessions/<id>.json        one per agent session
 items/open/<id>.json      one per open need
 items/resolved/<id>.json  resolved needs (moved here, never deleted)
 session-folders/<id>.json 1.2: the folder a whole session is in (hooks never write it)
+signals/<session>/<id>.json 1.3: what the user did with a need, for the agent of its session
 bin/waiting_on_you.py     the copy of the core that the hooks run
 INBOX.md                  written by `waiting-on-you md` (a view, not data)
 hook-errors.log           one line per hook error
@@ -95,8 +96,8 @@ File names are the id with every character outside `A-Za-z0-9_.-` replaced by `_
 
 | Event (Claude Code / Codex) | Effect |
 |---|---|
-| SessionStart | `waiting` (not when `source` is `compact`). 1.2: a known session whose `cwd` in the event is another folder (it was resumed there) takes that folder's `project`, `root`, `cwd` and `label`, and a `history` line; its needs keep their `project`. Other events never change these: their `cwd` follows the agent's `cd` |
-| UserPromptSubmit | `working`; `last_prompt`; `title` if empty |
+| SessionStart | `waiting` (not when `source` is `compact`). 1.2: a known session whose `cwd` in the event is another folder (it was resumed there) takes that folder's `project`, `root`, `cwd` and `label`, and a `history` line; its needs keep their `project`. Other events never change these: their `cwd` follows the agent's `cd`. 1.3: tells the agent (see signals) |
+| UserPromptSubmit | `working`; `last_prompt`; `title` if empty. 1.3: tells the agent (see signals) |
 | Stop | `waiting`; `last_message` (from the event, else the transcript's last assistant text) |
 | Notification, `notification_type` `permission_prompt` or `elicitation_dialog` (Claude Code) | `permission` |
 | PermissionRequest | `permission` (tool name and its description or command) |
@@ -123,8 +124,42 @@ File names are the id with every character outside `A-Za-z0-9_.-` replaced by `_
 | `depends_on`, `related_to` | 1.1: lists of other needs' ids or keys |
 | `due` | 1.1: `YYYY-MM-DD`, or empty |
 | `priority` | 1.1: `urgent`, `high`, `normal` (default) or `low` |
+| `options` | 1.3: the answers the user can choose from: a list of one-line texts (at most 12, each at most 120 characters). Entries that are not text are skipped |
+| `default` | 1.3: the option that applies when the user marks the need done without choosing, and for now when it is delayed. A value that is not one of `options` reads as none. Adding with a `default` that is not among the options adds it to them; new `options` drop a default that is not among them |
+| `choice` | 1.3: set by the writer that moves the need (below): `{ "option", "how", "until", "at", "by" }`. `how` is `picked` (the user chose the option), `default` (done without a choice) or `for-now` (delayed: the default applies until `until`, the folder's date, or until the user acts). Missing when the need has no choice where it is now |
 
 Moving a need (`waiting-on-you move`, or the extension): put the folder id in `folder`, store the field values under `fields[<folder id>]` (required fields must be set), append to `history`; a folder with `resolves` sets `status` and `resolved` and moves the file to `items/resolved/`; any other folder (or the inbox) sets `status` to `open` and moves the file to `items/open/`.
+
+### The choice (1.3)
+
+Where a need stands for its agent: `done`, `dismissed`, `archived` (any other resolved status), `delayed` (open, in a folder with `until`) or `open` (anywhere else). After each move (resolve, reopen, a folder, the inbox) the writer sets `choice` for where the need stands now:
+
+- `done`: the option chosen (`picked`), else the need's default (`default`), else none. An option can be given only when the need goes to `done`, and only one of its `options`; the writer checks it before it writes anything.
+- `delayed`: the default (`for-now`, with `until`), else none.
+- anywhere else: none (the field is removed; `history` keeps the old one).
+
+## signals/<session>/<id>.json (1.3)
+
+What the user did with a need, for the agent of the need's session. The folder name is the session id and the file name is the need's id (same rule as for other files). There is one file for each need, and it holds the latest signal. Writers of needs write it after each move of a need that has a `session`.
+
+| Field | Meaning |
+|---|---|
+| `session`, `item`, `key`, `title` | the session, and the need's id, key and title |
+| `event` | `done`, `dismissed`, `archived`, `delayed`, or `reopened` (back from one of these into the list) |
+| `choice` | the need's `choice`, when it has one |
+| `until` | `delayed`: the date it comes back |
+| `note` | the note given (done, dismissed, archived) or the reason (delayed), at most 300 characters |
+| `was` | `reopened`: the event the agent was told before |
+| `pending` | `true` while the agent has not been told |
+| `told` | when the agent was told; empty while it was not |
+| `by`, `at` | who made the change, and when |
+
+Rules:
+
+1. A move from `open` to `open` (the inbox to a folder that does not delay, for example) writes nothing. A need without a session writes nothing.
+2. A move to `done`, `dismissed`, `archived` or `delayed` writes the signal with `pending: true`. When the writer runs in the need's own session (`$WAITING_ON_YOU_SESSION` names it), the agent made the change itself: the signal is not pending (`told` is now), and no file is made when there was none.
+3. A move back to `open` writes `reopened` only when a signal exists. When the agent was told about the earlier event (`told` is set), the signal is pending (not when the agent made this change itself, as in rule 2). When the agent was not told, the signal is withdrawn: `pending: false` and `told` empty (there is nothing to take back). Signal files are never deleted.
+4. **Telling the agent.** On SessionStart and UserPromptSubmit, the hook prints the session's pending signals to stdout, one line for each need, oldest first. Claude Code and Codex add that output to the agent's context. One message holds at most 15 signals and about 4,000 characters, and the rest wait for the next event. Then the hook sets `pending: false` and `told` on each signal it printed, unless a newer signal replaced the file in the meantime (`at` or `event` changed). Other events print nothing. `waiting-on-you decisions` prints the same text for a session on demand, and also marks the signals told (`--peek` does not).
 
 ## session-folders/<id>.json (1.2)
 
@@ -144,7 +179,7 @@ Moving a session: check everything first (the folder exists, its required fields
 
 0. **Needs that wait now.** An open need waits on you when it is in no folder, in an unknown folder, in a folder whose `counts` is true, or in a folder with `until` whose date (in the need's `fields`) is today or earlier ("back"). Today is the viewer's local date. Other open needs stay out of the view and the count.
 1. **Effective state.** A session in `permission` reads as `working` when its transcript changed more than 5 seconds after `since` (the prompt was answered and no new event came).
-2. **Visible sessions.** A session shows when it has open items, or its effective state is `permission`, or it is `waiting` and `updated` is less than 12 hours old (a setting). Closed and old sessions show only with `--all`. 1.2: a session in a folder (its record's `folder` names a known folder) that is `waiting` and recent shows only when that folder has no `until` and `counts`; never for a resolving folder. In a folder with `until`, it stays out until that date (in the record's `fields`); from that date it is *back*: it shows, whatever its state and age. A shown session carries its folder id (empty when none) and whether it is back. It still counts only by its needs and a permission prompt.
+2. **Visible sessions.** A session shows when it has open items, or its effective state is `permission`, or it is `waiting` and `updated` is less than 12 hours old (a setting). Closed and old sessions show only with `--all`. 1.2: a session in a folder (its record's `folder` names a known folder) that is `waiting` and recent shows only when that folder has no `until` and `counts`; never for a resolving folder. In a folder with `until`, it stays out until that date (in the record's `fields`); from that date it is *back*: it shows, whatever its state and age. A shown session carries its folder id (empty when none) and whether it is back. It still counts only by its needs and a permission prompt. 1.3: a shown session also carries `decisions`, the number of its pending signals (0 for the "no session" entry).
 3. **Orphan items.** An item whose `session` is empty or unknown shows in its project under a "no session" entry.
 4. **Count.** Open items plus sessions in `permission`. An idle (`waiting`) session shows but does not count.
 5. **Order.** Projects: higher count first, then name (case-insensitive). Sessions: `permission`, `waiting`, `working`, no session, `closed`; then more items first; then the newest `updated` first. Items: priority (`urgent`, `high`, `normal`, `low`), then oldest `created` first; ties keep the file-name order.

@@ -2,7 +2,7 @@
   "name": "waiting-on-you",
   "displayName": "Waiting On You",
   "description": "What your AI coding agents (Claude Code, Codex) wait on you for, in which session, of which project. One list, always on screen, with folders (Delayed, Done, Archived and your own).",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "hazho",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -157,6 +157,12 @@
         "command": "waitingOnYou.doneWithNote",
         "title": "Done, with a note...",
         "category": "Waiting On You"
+      },
+      {
+        "command": "waitingOnYou.choose",
+        "title": "Choose an option...",
+        "category": "Waiting On You",
+        "icon": "$(list-selection)"
       },
       {
         "command": "waitingOnYou.dismiss",
@@ -383,9 +389,14 @@
           "group": "inline@1"
         },
         {
+          "command": "waitingOnYou.choose",
+          "when": "view == waitingOnYou.needs && viewItem =~ /^item.*-options$/",
+          "group": "inline@2"
+        },
+        {
           "command": "waitingOnYou.done",
           "when": "view == waitingOnYou.needs && viewItem =~ /^item/",
-          "group": "inline@2"
+          "group": "inline@3"
         },
         {
           "command": "waitingOnYou.reply",
@@ -393,8 +404,13 @@
           "group": "1_act@1"
         },
         {
+          "command": "waitingOnYou.choose",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^f?item.*-options$/",
+          "group": "2_resolve@0"
+        },
+        {
           "command": "waitingOnYou.openRef",
-          "when": "view == waitingOnYou.needs && viewItem == item-refs",
+          "when": "view == waitingOnYou.needs && viewItem =~ /^item-refs/",
           "group": "1_act@2"
         },
         {
@@ -419,17 +435,17 @@
         },
         {
           "command": "waitingOnYou.delay",
-          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$|fitem-options$)/",
           "group": "4_folder@1"
         },
         {
           "command": "waitingOnYou.moveToFolder",
-          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$|fitem-options$)/",
           "group": "4_folder@2"
         },
         {
           "command": "waitingOnYou.archive",
-          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$|fitem-options$)/",
           "group": "4_folder@3"
         },
         {
@@ -449,32 +465,32 @@
         },
         {
           "command": "waitingOnYou.setPriority",
-          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$|fitem-options$)/",
           "group": "5_plan@1"
         },
         {
           "command": "waitingOnYou.setDue",
-          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$|fitem-options$)/",
           "group": "5_plan@2"
         },
         {
           "command": "waitingOnYou.addDependency",
-          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$|fitem-options$)/",
           "group": "6_link@1"
         },
         {
           "command": "waitingOnYou.addRelated",
-          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$|fitem-options$)/",
           "group": "6_link@2"
         },
         {
           "command": "waitingOnYou.removeLink",
-          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$)/",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^(item|fitem$|fitem-options$)/",
           "group": "6_link@3"
         },
         {
           "command": "waitingOnYou.done",
-          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem == fitem",
+          "when": "view =~ /^waitingOnYou\\.(needs|folders)$/ && viewItem =~ /^fitem($|-options$)/",
           "group": "2_resolve@1"
         },
         {
@@ -525,6 +541,10 @@
         },
         {
           "command": "waitingOnYou.doneWithNote",
+          "when": "false"
+        },
+        {
+          "command": "waitingOnYou.choose",
           "when": "false"
         },
         {

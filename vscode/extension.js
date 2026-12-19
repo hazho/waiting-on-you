@@ -128,7 +128,8 @@ function sessionNode(p, e, where = 'tree') {
   if (where === 'flat') description = m.fillTemplate('{d} · {project}', { d: description, project: p.name });
   const folder = e.folder ? folderDefs().find((f) => f.id === e.folder) : null;
   const mark = folder ? `${e.back ? 'back from ' : ''}${folder.name}` : '';
-  ti.description = [description, mark].filter(Boolean).join(' · ');
+  const told = e.decisions ? `${e.decisions} to tell the agent` : '';
+  ti.description = [description, mark, told].filter(Boolean).join(' · ');
   ti.iconPath = themeIcon(STATE_ICON[e.state] || 'circle-outline', color);
   decorate(ti, 'session', s.id || `none:${p.name}`, color, '');
   ti.contextValue = !s.id ? 'orphan' : (folder ? 'session-in-folder' : 'session');
@@ -157,7 +158,8 @@ function itemNode(p, e, it, where = 'tree') {
   ti.description = [description, needMarks(it)].filter(Boolean).join(' · ');
   ti.iconPath = themeIcon(icons[it.kind] || 'circle-outline', color);
   decorate(ti, 'need', it.id, color, '');
-  ti.contextValue = it.refs && it.refs.length ? 'item-refs' : 'item';
+  // item, item-refs, item-options, item-refs-options: the menus offer Open link and Choose an option by these
+  ti.contextValue = `item${it.refs && it.refs.length ? '-refs' : ''}${m.itemOptions(it).length ? '-options' : ''}`;
   ti.tooltip = itemTooltip(it);
   const node = { kind: 'item', p, e, it, treeItem: ti };
   ti.command = { command: 'waitingOnYou.showItem', title: 'Show need', arguments: [node] };
@@ -241,7 +243,15 @@ function needMarks(it) {
   if (it.priority && it.priority !== 'normal') marks.push(it.priority);
   if (it.due) marks.push(flags.overdue ? `overdue ${it.due}` : `due ${it.due}`);
   if (flags.blocked_by && flags.blocked_by.length) marks.push('blocked');
+  const options = m.itemOptions(it);
+  if (options.length) marks.push(m.itemDefault(it) ? `default: ${m.itemDefault(it)}` : `${options.length} options`);
   return marks.join(' · ');
+}
+
+// A need's options for a tooltip or a preview, the default marked.
+function optionsMarkdown(it) {
+  const def = m.itemDefault(it);
+  return m.itemOptions(it).map((o) => (o === def ? `**${o}** (default)` : o)).join(' · ');
 }
 
 // Colour of a need: the user's need colour, else red when overdue, else its folder's colour.
@@ -269,6 +279,9 @@ function itemExtraTooltip(md, it) {
   if (it.related_to && it.related_to.length) extra.push(`related to ${it.related_to.join(', ')}`);
   if (it._flags && it._flags.blocked_by && it._flags.blocked_by.length) extra.push(`**blocked by ${it._flags.blocked_by.join(', ')}**`);
   if (extra.length) md.appendMarkdown(`\n\n${extra.join(' · ')}`);
+  if (m.itemOptions(it).length) md.appendMarkdown(`\n\nOptions: ${optionsMarkdown(it)}`);
+  const words = m.choiceWords(it.choice);
+  if (words) md.appendMarkdown(`\n\nChoice: ${words}`);
 }
 
 // The Folders (categories) section: one row per folder, each with its needs.
@@ -313,10 +326,10 @@ function folderChildren(folder) {
   return folderSessionNodes(folder).concat(result.items.slice(0, 200).map((it) => {
     const ti = new vscode.TreeItem(it.title || '(no title)', COLLAPSE.None);
     ti.id = `fitem:${folder.id}:${it.id}`;
-    ti.description = [valuesText(folder, folderValues(it, folder.id)), it.project].filter(Boolean).join(' · ');
+    ti.description = [valuesText(folder, folderValues(it, folder.id)), m.choiceWords(it.choice), it.project].filter(Boolean).join(' · ');
     ti.iconPath = themeIcon(KIND_ICON[it.kind] || 'circle-outline', folder.color);
     ti.tooltip = itemTooltip(it);
-    ti.contextValue = it.status && it.status !== 'open' ? 'fitem-resolved' : 'fitem';
+    ti.contextValue = it.status && it.status !== 'open' ? 'fitem-resolved' : (m.itemOptions(it).length ? 'fitem-options' : 'fitem');
     const n = { kind: 'item', p: { name: it.project, conf: findConf(it.project) }, e: { session: { id: it.session || '', label: '' } }, it, treeItem: ti };
     ti.command = { command: 'waitingOnYou.showItem', title: 'Show need', arguments: [n] };
     return n;
@@ -409,9 +422,35 @@ async function pickLinks(it, current, placeHolder) {
   return picks && picks.map((x) => x.ref);
 }
 
-// One form to put a need or a whole session in a folder. Rows: Save; the folder; its own fields (* = required);
-// then the basic values: note, priority, due date and, for a need, its links. Pick a row to change it; Escape
-// on the form cancels. Returns { folder, values, changes } (changes: only the basic values that were changed).
+// The answer typed into a need's session by "Tell the agent now": what the user did with the need.
+function tellPrompt(it) {
+  const byId = new Map(folderDefs().map((f) => [f.id, f]));
+  const place = m.itemPlace(it, byId);
+  const c = it.choice || {};
+  let what;
+  if (place === 'done') what = c.how === 'picked' ? `I chose "${c.option}".` : (c.option ? `Done: the default "${c.option}" applies.` : 'Done.');
+  else if (place === 'delayed') {
+    const until = m.folderUntil(it, byId);
+    what = `Not now${until ? `, until ${until}` : ''}.${c.option ? ` For now the default "${c.option}" applies.` : ''}`;
+  } else if (place === 'dismissed') what = 'No longer needed: do nothing more about it.';
+  else if (place === 'archived') what = 'Archived: do nothing more about it.';
+  else what = 'It is back in my list: wait for my answer.';
+  return `Re "${it.title}" (${it.key || it.id}): ${what}`;
+}
+
+// One of a need's options, its default marked. Undefined: cancelled.
+async function pickOption(it, placeHolder) {
+  const def = m.itemDefault(it);
+  const items = m.itemOptions(it).map((o) => ({ label: o, description: o === def ? '(default)' : '', option: o }));
+  if (!items.length) { vscode.window.showInformationMessage('Waiting On You: this need has no options.'); return undefined; }
+  const pick = await vscode.window.showQuickPick(items, { placeHolder: placeHolder || `"${it.title}": which option? (it is then done, and its agent is told)` });
+  return pick && pick.option;
+}
+
+// One form to put a need or a whole session in a folder. Rows: Save; the folder; for a need with options going
+// to Done, the option; the folder's own fields (* = required); then the basic values: note, priority, due date
+// and, for a need, its links. Pick a row to change it; Escape on the form cancels.
+// Returns { folder, values, changes, option } (changes: only the basic values that were changed).
 async function folderForm({ subject, folderId, current, basic, it = null, session = false }) {
   let folder = m.findFolder(folderDefs(), folderId);
   if (!folder) return undefined;
@@ -420,14 +459,19 @@ async function folderForm({ subject, folderId, current, basic, it = null, sessio
   const b = { ...basic };
   const changed = new Set();
   const keep = session ? '(each need keeps its own)' : '(empty)';
+  const def = it ? m.itemDefault(it) : '';
+  let option;
   let problem = '';
   for (;;) {
     const mine = valuesOf(folder);
     const fields = folder.fields || [];
+    const choosing = Boolean(it && folder.resolves === 'done' && m.itemOptions(it).length);
+    const forNow = def && folder.until ? ` · for now: ${def} (the default)` : '';
     const rows = [
-      { label: '$(check) Save', description: problem || `to ${folder.name}`, id: 'save' },
+      { label: '$(check) Save', description: problem || `to ${folder.name}${forNow}`, id: 'save' },
       { label: '$(folder) Folder', description: folder.name, detail: folder.description || undefined, id: 'folder' },
     ];
+    if (choosing) rows.push({ label: '$(list-selection) Option', description: option || (def ? `${def} (the default)` : '(none)'), id: 'option' });
     const sep = (label) => { if (SEPARATOR !== undefined) rows.push({ label, kind: SEPARATOR }); };
     if (fields.length) sep(`${folder.name} fields`);
     for (const f of fields) {
@@ -446,13 +490,17 @@ async function folderForm({ subject, folderId, current, basic, it = null, sessio
     problem = '';
     if (pick.id === 'save') {
       try { m.applyFields(folder, {}, mine); } catch (err) { problem = `$(error) ${err.message}`; continue; }
+      if (choosing && !option && !def) { problem = '$(error) This need has no default: pick its option'; continue; }
       const changes = {};
       for (const k of changed) changes[k] = b[k];
-      return { folder, values: mine, changes };
+      return { folder, values: mine, changes, option: choosing ? option : undefined };
     }
     if (pick.id === 'folder') {
       const id = await pickFolder(subject, { inbox: false });
       if (id) folder = m.findFolder(folderDefs(), id) || folder;
+    } else if (pick.id === 'option') {
+      const v = await pickOption(it, `"${it.title}": which option?`);
+      if (v) option = v;
     } else if (pick.field) {
       const v = await askField(folder, pick.field, mine[pick.field.key]);
       if (v !== undefined) mine[pick.field.key] = v;
@@ -551,6 +599,11 @@ function sessionMarkdown(id) {
     `Session \`${s.id}\` · started ${s.started || '?'}${resume ? ` · in a terminal: \`${resume(s.id)}\`` : ''}`,
   ];
   if (state === 'permission' && s.permission) lines.push('', `**Waiting on a permission prompt:** ${s.permission}`);
+  const untold = m.pendingSignals(home, s.id);
+  if (untold.length) {
+    lines.push('', `## To tell the agent (${untold.length})`, '', 'Its agent is told on its next prompt (or when it runs `waiting-on-you decisions`).', '');
+    for (const x of untold) lines.push(`- ${x.title || x.item}: ${x.event}${m.choiceWords(x.choice) ? ` (${m.choiceWords(x.choice)})` : ''}`);
+  }
   if (items.length) {
     lines.push('', `## Waiting on you (${items.length})`, '');
     for (const it of items) lines.push(`- **${it.kind}** ${it.title}${it.refs && it.refs.length ? ` (${it.refs.join(', ')})` : ''}`);
@@ -588,6 +641,12 @@ function itemMarkdown(id) {
   if (it.depends_on && it.depends_on.length) facts.push(`depends on ${it.depends_on.map((x) => `\`${x}\``).join(', ')}`);
   if (it.related_to && it.related_to.length) facts.push(`related to ${it.related_to.map((x) => `\`${x}\``).join(', ')}`);
   if (facts.length) lines.push('', facts.join(' · '));
+  if (m.itemOptions(it).length) lines.push('', `**Options:** ${optionsMarkdown(it)}`);
+  const words = m.choiceWords(it.choice);
+  if (words) lines.push('', `**Choice:** ${words}${it.choice.until ? `, until ${it.choice.until}` : ''}`);
+  const signal = it.session ? m.readSignal(home, it.session, it.id) : null;
+  if (signal && signal.pending) lines.push('', `Its agent is told on its next prompt: ${signal.event}.`);
+  else if (signal && signal.told) lines.push('', `Its agent was told: ${signal.event} (${signal.told}).`);
   if (it.note) lines.push('', `**Note:** ${it.note}`);
   if (it.detail) lines.push('', '## Detail', '', it.detail);
   if (it.history && it.history.length) {
@@ -817,22 +876,43 @@ function activate(context) {
     if (ev.affectsConfiguration('waitingOnYou')) { placeCore(); startWatch(); refresh(); docs.fire(); }
   }));
 
-  const resolveNode = async (node, outcome, askNote) => {
+  // The notice after a need moved: what was recorded and whether its agent is told; Undo, and "Tell the agent
+  // now" (opens its session with the answer typed in) while the agent has not been told.
+  const noticeAfter = async (it, label, undo) => {
+    const words = m.choiceWords(it.choice);
+    const signal = it.session ? m.readSignal(storeHome(), it.session, it.id) : null;
+    const tell = Boolean(signal && signal.pending);
+    const buttons = tell ? ['Undo', 'Tell the agent now'] : ['Undo'];
+    const pick = await vscode.window.showInformationMessage(
+      `Waiting On You: ${label}: ${it.title}${words ? ` (${words})` : ''}${tell ? '. Its agent is told on its next prompt.' : ''}`, ...buttons);
+    if (pick === 'Undo') {
+      try { undo(); } catch (err) { vscode.window.showErrorMessage(`Waiting On You: ${err.message}`); }
+      refresh();
+    } else if (pick === 'Tell the agent now') {
+      const s = m.readJson(path.join(storeHome(), 'sessions', `${m.safeName(it.session)}.json`));
+      if (s) await openSession(s, tellPrompt(it));
+    }
+  };
+
+  // Done on a need with options records its default; with no default, it asks for the option first.
+  const resolveNode = async (node, outcome, askNote, option) => {
     if (!node || !node.it) return;
+    const it = node.it;
+    if (outcome === 'done' && option === undefined && m.itemOptions(it).length && !m.itemDefault(it)) {
+      option = await pickOption(it, `"${it.title}" has no default: which option? (it is then done)`);
+      if (!option) return;
+    }
     let note = '';
     if (askNote) {
-      note = await vscode.window.showInputBox({ prompt: `${outcome}: ${node.it.title}`, placeHolder: 'Note, e.g. "yes, go on"' });
+      note = await vscode.window.showInputBox({ prompt: `${outcome}: ${it.title}`, placeHolder: 'Note, e.g. "yes, go on"' });
       if (note === undefined) return;
     }
-    const previous = m.folderOf(node.it) || m.INBOX;
-    const done = m.resolveItem(storeHome(), node.it.id, outcome, note);
+    const previous = m.folderOf(it) || m.INBOX;
+    let done;
+    try { done = m.resolveItem(storeHome(), it.id, outcome, note, 'you', option); } catch (err) { vscode.window.showErrorMessage(`Waiting On You: ${err.message}`); return; }
     refresh();
     if (!done) { vscode.window.showWarningMessage('Waiting On You: this need is already resolved.'); return; }
-    const pick = await vscode.window.showInformationMessage(`Waiting On You: ${outcome}: ${done.title}`, 'Undo');
-    if (pick === 'Undo') {
-      try { m.moveToFolder(storeHome(), done.id, previous, {}); } catch (err) { vscode.window.showErrorMessage(`Waiting On You: ${err.message}`); }
-      refresh();
-    }
+    await noticeAfter(done, outcome, () => m.moveToFolder(storeHome(), done.id, previous, {}));
   };
 
   const connect = async (tool) => {
@@ -867,13 +947,10 @@ function activate(context) {
   const afterMove = async (moved, previous, label, restore) => {
     refresh();
     if (!moved) { vscode.window.showWarningMessage('Waiting On You: this need is gone from the store.'); return; }
-    const pick = await vscode.window.showInformationMessage(`Waiting On You: ${label}: ${moved.title}`, 'Undo');
-    if (pick !== 'Undo') return;
-    try {
+    await noticeAfter(moved, label, () => {
       m.moveToFolder(storeHome(), moved.id, previous || m.INBOX, {});
       if (restore && Object.keys(restore).length) m.editItem(storeHome(), moved.id, restore);
-    } catch (err) { vscode.window.showErrorMessage(`Waiting On You: ${err.message}`); }
-    refresh();
+    });
   };
   // A need into a folder through the form (Inbox needs no form); Delay and Archive open it preset to their folder.
   const moveNode = async (node, folderId) => {
@@ -892,7 +969,7 @@ function activate(context) {
       const before = { note: it.note || '', priority: it.priority || 'normal', due: it.due || '', depends_on: it.depends_on || [], related_to: it.related_to || [] };
       const restore = {};
       for (const k of Object.keys(result.changes)) restore[k] = before[k];
-      const moved = m.moveToFolder(storeHome(), it.id, result.folder.id, result.values);
+      const moved = m.moveToFolder(storeHome(), it.id, result.folder.id, result.values, 'you', undefined, result.option);
       if (moved && Object.keys(result.changes).length) m.editItem(storeHome(), it.id, result.changes);
       await afterMove(moved, previous, `moved to ${result.folder.name}`, restore);
     } catch (err) {
@@ -1107,6 +1184,11 @@ function activate(context) {
   });
   reg('waitingOnYou.newChat', (node) => node && node.p && newChat(projectRootOf(node.p, node.p.name), '', `${node.p.name} is not this window's folder.`));
   reg('waitingOnYou.done', (node) => resolveNode(node, 'done', false));
+  reg('waitingOnYou.choose', async (node) => {
+    if (!node || !node.it) return;
+    const option = await pickOption(node.it);
+    if (option) await resolveNode(node, 'done', false, option);
+  });
   reg('waitingOnYou.doneWithNote', (node) => resolveNode(node, 'done', true));
   reg('waitingOnYou.dismiss', (node) => resolveNode(node, 'dismissed', true));
   reg('waitingOnYou.copyKey', (node) => node && node.it && vscode.env.clipboard.writeText(node.it.key || node.it.id));
