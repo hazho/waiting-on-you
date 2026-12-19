@@ -329,7 +329,9 @@ function writeItem(home, found, item, target) {
 // Done records the option chosen (option), else the need's default; Delayed records the default for now.
 // note: a note given with the move (it becomes the need's note, and goes to the agent with the signal).
 // own: the agent of the need's session made the move itself, so it is not told back.
-function moveToFolder(home, id, folderRef, values, by = 'you', today, { option, note, own = false } = {}) {
+// A need already done that moves to Done again with no option keeps its picked option (keep: false gives it its
+// default, as an Undo that puts back a default choice needs).
+function moveToFolder(home, id, folderRef, values, by = 'you', today, { option, note, own = false, keep = true } = {}) {
   const found = findItemFile(home, id);
   if (!found) return null;
   const folders = loadFolders(readJson(path.join(home, 'config.json')) || {});
@@ -360,7 +362,7 @@ function moveToFolder(home, id, folderRef, values, by = 'you', today, { option, 
   const here = folder ? it.fields[folder.id] : {};
   const said = note ? String(note) : String(here.note || here.reason || ''); // this move's note, for the agent
   const fieldsShown = Object.entries(here).filter(([, v]) => v !== '').map(([k, v]) => `${k}=${v}`).join(', ');
-  const shown = [fieldsShown, setChoice(it, foldersById, option, by, now)].filter(Boolean).join('; ');
+  const shown = [fieldsShown, setChoice(it, foldersById, option, by, now, keep && before === 'done')].filter(Boolean).join('; ');
   it.updated = now;
   if (!Array.isArray(it.history)) it.history = [];
   it.history.push({ at: now, what: `moved to ${folder ? folder.name : 'Inbox'} by ${by}${shown ? ` (${shown})` : ''}` });
@@ -470,12 +472,13 @@ function folderUntil(it, foldersById) {
 // The need's `choice` for where it stands now: done with the option picked ("picked"), else with its default
 // ("default"); delayed with its default for now ("for-now", until the folder's date). Anywhere else, or with
 // no default, it has none. Returns a few words for the history ('' when it has none).
-// A picked choice stays as it is while the need stays done and no option is given (a move within Done, or Undo).
-function setChoice(it, foldersById, option, by, now) {
+// keep: the need was done before this move (a move within Done), so a picked choice stays as it is when no option
+// is given, while it is still one of its options.
+function setChoice(it, foldersById, option, by, now, keep = false) {
   const place = itemPlace(it, foldersById);
   const def = itemDefault(it);
   const prev = it.choice;
-  if (place === 'done' && (option === undefined || option === null) && prev && typeof prev === 'object'
+  if (keep && place === 'done' && (option === undefined || option === null) && prev && typeof prev === 'object'
     && prev.how === 'picked' && itemOptions(it).includes(prev.option)) return choiceWords(prev);
   let choice = null;
   if (place === 'done' && (option || def)) choice = { option: option || def, how: option ? 'picked' : 'default' };

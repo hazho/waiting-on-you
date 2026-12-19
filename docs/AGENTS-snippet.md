@@ -63,6 +63,6 @@ One need per thing to do. Put the reasons in `--detail`, not in the title. Put t
 | dismisses or archives it | no longer needed; do nothing | none |
 | brings it back to the list | an earlier answer no longer stands; wait | none |
 
-The Claude Code and Codex hooks give this to the agent on its next prompt (and when a session starts or resumes). A change the agent makes itself is not told back to it. That covers `add --folder`, and in Claude Code (which gives each session `$WAITING_ON_YOU_SESSION`) any command it runs in its own session. A Codex agent is also told about its own `done`.
+The Claude Code and Codex hooks give this to the agent on its next prompt (and when a session starts or resumes). A change the agent makes itself is not told back to it. That covers `add --folder`, and in Claude Code (which gives each session `$WAITING_ON_YOU_SESSION`) any command it runs in its own session. A Codex agent is told about its other changes too (`done`, `dismiss`, `delay`, `move`, ...), since Codex gives no session id.
 
 `waiting-on-you decisions` counts what it shows as told only when it knows the session (`--session`, or `$WAITING_ON_YOU_SESSION`). When it guesses the session from the folder (as in Codex), it only shows the decisions, and the hook still gives them to the agent with its next prompt.

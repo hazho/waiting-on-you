@@ -760,10 +760,12 @@ def find_any_item(home: Path, ref: str, project: str | None = None):
 
 def move_item(home: Path, ref: str, folder_ref: str | None, values: dict | None = None, by: str | None = None,
               project: str | None = None, today: str | None = None, option: str | None = None,
-              note: str | None = None, own: bool = False) -> dict:
+              note: str | None = None, own: bool = False, keep: bool = True) -> dict:
     """Put a need in a folder ('inbox' takes it out of every folder). Done and Archived resolve it;
     any other folder keeps it open. Its values for each folder are kept under fields[<folder id>].
     Done records the option chosen (option), else the need's default; Delayed records the default for now.
+    A need already done that moves to Done again with no option keeps its picked option (keep=False: it gets
+    its default, as an Undo that puts back a default choice needs).
     note: a note given with the move (it becomes the need's note, and goes to the agent with the signal).
     own=True: the agent of the need's session made the move itself (`add --folder`), so it is not told back."""
     item, where = find_any_item(home, ref, project)
@@ -795,7 +797,7 @@ def move_item(home: Path, ref: str, folder_ref: str | None, values: dict | None 
     here = item["fields"].get(folder["id"], {}) if folder else {}
     said = str(note) if note else str(here.get("note") or here.get("reason") or "")  # this move's note, for the agent
     shown = ", ".join(f"{k}={v}" for k, v in here.items() if v != "")
-    words = set_choice(item, folders_by_id, option, by, now)
+    words = set_choice(item, folders_by_id, option, by, now, keep=keep and before == "done")
     shown = "; ".join(x for x in (shown, words) if x)
     item["updated"] = now
     item.setdefault("history", []).append(
@@ -928,15 +930,17 @@ def folder_until(item: dict, folders_by_id: dict) -> str:
     return str(values.get(folder["until"]) or "") if folder.get("until") and isinstance(values, dict) else ""
 
 
-def set_choice(item: dict, folders_by_id: dict, option: str | None, by: str | None, now: str) -> str:
+def set_choice(item: dict, folders_by_id: dict, option: str | None, by: str | None, now: str,
+               keep: bool = False) -> str:
     """The need's `choice` for where it stands now: done with the option picked ('picked'), else with its default
     ('default'); delayed with its default for now ('for-now', until the folder's date). Anywhere else, or with no
-    default, it has none. A picked choice stays as it is while the need stays done and no option is given (a
-    move within Done, or Undo putting it back). Returns a few words for the history ('' when it has none)."""
+    default, it has none. keep: the need was done before this move (a move within Done), so a picked choice stays
+    as it is when no option is given, while it is still one of its options. Returns a few words for the history
+    ('' when it has none)."""
     place = item_place(item, folders_by_id)
     default = item_default(item)
     prev = item.get("choice")
-    if place == "done" and option is None and isinstance(prev, dict) and prev.get("how") == "picked" \
+    if keep and place == "done" and option is None and isinstance(prev, dict) and prev.get("how") == "picked" \
             and prev.get("option") in item_options(item):
         return choice_words(prev)
     choice = None

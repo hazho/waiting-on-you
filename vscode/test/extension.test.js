@@ -303,6 +303,19 @@ test('the extension activates and draws every view', async () => {
     const i11 = read('items/resolved/i11.json');
     const i12 = read('items/resolved/i12.json');
     assert.deepStrictEqual([i11.choice.option, i11.choice.how, i12.choice.option, i12.choice.how], ['dark', 'picked', 'keep', 'default']);
+    // A move within Done: the form's Option row starts at the pick; Undo puts the earlier choice back as it was.
+    const doneItemRow = (id) => walk(trees['waitingOnYou.folders']).find((r) => r.kind === 'item' && r.it.id === id);
+    let withinRows = null;
+    answers.pick.push(row('archived'), row('folder'), row('done'), (items) => { withinRows = items; return row('save')(items); });
+    await commands['waitingOnYou.moveToFolder'](doneItemRow('i8'));
+    assert.strictEqual(withinRows.find((x) => x.id === 'option').description, '9090', 'the Option row starts at the pick');
+    const kept8 = read('items/resolved/i8.json');
+    assert.deepStrictEqual([kept8.choice.option, kept8.choice.how], ['9090', 'picked']);
+    answers.pick.push(row('archived'), row('folder'), row('done'), row('option'), (items) => items.find((x) => x.option === 'drop'), row('save'));
+    answers.info.push((text, buttons) => { assert.match(text, /moved to Done: Drop the table\? \(option "drop", chosen\)/); return buttons[0]; });
+    await commands['waitingOnYou.moveToFolder'](doneItemRow('i7'));
+    const back7 = read('items/resolved/i7.json');
+    assert.deepStrictEqual([back7.choice.option, back7.choice.how], ['keep', 'default'], 'Undo put back the default choice');
     assert.deepStrictEqual(answers, { pick: [], input: [], info: [] }, 'every prepared answer was used');
     assert.deepStrictEqual(errors, [], 'no error was shown');
   } finally {

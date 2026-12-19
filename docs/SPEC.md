@@ -134,7 +134,7 @@ Moving a need (`waiting-on-you move`, or the extension): put the folder id in `f
 
 Where a need stands for its agent: `done`, `dismissed`, `archived` (any other resolved status), `delayed` (open, in a folder with `until`) or `open` (anywhere else). After each move (resolve, reopen, a folder, the inbox) the writer sets `choice` for where the need stands now:
 
-- `done`: the option chosen (`picked`), else the need's default (`default`), else none. An option can be given only when the need goes to `done`, and only one of its `options`; the writer checks it before it writes anything (for every need of the move). A `picked` choice stays as it is when the need moves to `done` again with no option (within Done, or Undo putting it back), while that option is still one of its `options`.
+- `done`: the option chosen (`picked`), else the need's default (`default`), else none. An option can be given only when the need goes to `done`, and only one of its `options`; the writer checks it before it writes anything (for every need of the move). A `picked` choice stays as it is when a need that is already done moves to `done` again with no option (a move within Done), while that option is still one of its `options`. A need that leaves Done loses its choice (below), so a writer that undoes a move puts the earlier choice back itself: it gives the option picked before, or none for the default.
 - `delayed`: the default (`for-now`, with `until`), else none.
 - anywhere else: none (the field is removed; `history` keeps the old one).
 

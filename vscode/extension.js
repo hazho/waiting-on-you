@@ -460,7 +460,9 @@ async function folderForm({ subject, folderId, current, basic, it = null, sessio
   const changed = new Set();
   const keep = session ? '(each need keeps its own)' : '(empty)';
   const def = it ? m.itemDefault(it) : '';
-  let option;
+  // a need already in Done keeps its pick unless another is chosen: the Option row starts there
+  const picked = it && m.folderOf(it) === 'done' && it.choice && it.choice.how === 'picked' && m.itemOptions(it).includes(it.choice.option);
+  let option = picked ? it.choice.option : undefined;
   let problem = '';
   for (;;) {
     const mine = valuesOf(folder);
@@ -947,12 +949,13 @@ function activate(context) {
   };
 
   // restore: the values the form changed, as they were before (Undo puts them back too). picked: the option the
-  // user had chosen when the need was in Done before, so Undo puts that choice back, not the default.
+  // user had chosen when the need was in Done before. Undo puts the choice back as it was: that option, else the
+  // default (keep: false, so a pick made by the move itself does not stay).
   const afterMove = async (moved, previous, label, restore, picked) => {
     refresh();
     if (!moved) { vscode.window.showWarningMessage('Waiting On You: this need is gone from the store.'); return; }
     await noticeAfter(moved, label, () => {
-      m.moveToFolder(storeHome(), moved.id, previous || m.INBOX, {}, 'you', undefined, { option: previous === 'done' ? picked : undefined });
+      m.moveToFolder(storeHome(), moved.id, previous || m.INBOX, {}, 'you', undefined, { option: previous === 'done' ? picked : undefined, keep: false });
       if (restore && Object.keys(restore).length) m.editItem(storeHome(), moved.id, restore);
     });
   };

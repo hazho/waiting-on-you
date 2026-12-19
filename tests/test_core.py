@@ -947,6 +947,28 @@ class Decisions(StoreCase):
         woy.move_session(self.home, "s1", "delayed", {"delayed_to": "2999-01-01"}, note="after the freeze", by="you")
         self.assertEqual(self.signal(b)["note"], "after the freeze")
 
+    def test_a_pick_stays_only_within_done(self):
+        self.hook("Stop")
+        it = self.need()
+
+        def stale_pick():  # an open need with a pick left by an older writer (0.3.0 keeps fields it does not know)
+            path = woy.item_path(self.home, "open", it["id"])
+            data = woy.read_json(path)
+            data["choice"] = {"option": "drop", "how": "picked", "at": "2026-01-01T00:00:00Z", "by": "you"}
+            woy.write_json(path, data)
+
+        stale_pick()
+        done = woy.resolve_item(self.home, "drop", by="you")
+        self.assertEqual((done["choice"]["option"], done["choice"]["how"]), ("keep", "default"))
+        # within Done a pick stays; keep=False (an Undo that puts back a default choice) gives the default
+        woy.move_item(self.home, "drop", "done", by="you", option="drop")
+        self.assertEqual(woy.move_item(self.home, "drop", "done", by="you")["choice"]["how"], "picked")
+        self.assertEqual(woy.move_item(self.home, "drop", "done", by="you", keep=False)["choice"]["how"], "default")
+        # from the list, a move to Done with a stale pick gives the default too
+        woy.move_item(self.home, "drop", "inbox", by="you")
+        stale_pick()
+        self.assertEqual(woy.move_item(self.home, "drop", "done", by="you")["choice"]["how"], "default")
+
     def test_checks_before_writing_and_a_guessed_session(self):
         self.hook("Stop")
         self.need(key="a")
@@ -964,10 +986,10 @@ class Decisions(StoreCase):
             self.assertEqual(woy.main(["decisions"]), 0)
         self.assertIn("guessed from this folder", out.getvalue())
         self.assertEqual(len(woy.pending_signals(self.home, "s1")), 2)  # only peeked at
-        # a hand-edited signal with a huge title and key still gives a short line
+        # a hand-edited signal with a huge title, key, note and option still gives a short line
         long_sig = {"session": "s1", "item": "x", "key": "k" * 5000, "title": "t" * 5000, "event": "done", "pending": True,
-                    "note": "n" * 5000, "at": "2026-01-01T00:00:00Z"}
-        self.assertLessEqual(len(woy.signal_line(long_sig)), woy.MAX_TOLD_LINE)
+                    "note": "n" * 5000, "choice": {"option": "o" * 5000, "how": "picked"}, "at": "2026-01-01T00:00:00Z"}
+        self.assertEqual(len(woy.signal_line(long_sig)), woy.MAX_TOLD_LINE)  # cut at the cap
         text, shown = woy.tell_text([long_sig] * 10, woy.MAX_TOLD, woy.MAX_TOLD_CHARS)
         self.assertLessEqual(len(text), woy.MAX_TOLD_CHARS)
 

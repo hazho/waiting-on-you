@@ -352,6 +352,14 @@ test('what the agent knew survives an untold signal; a pick and a note go with t
   const c = m.readJson(path.join(home, 'items', 'resolved', 'c.json'));
   const d = m.readJson(path.join(home, 'items', 'resolved', 'd.json'));
   assert.deepStrictEqual([c.choice.option, c.choice.how, d.choice.how, sig('d').note], ['y', 'picked', 'default', 'all set']);
+  // a pick stays only within Done: a stale pick on an open need (an older writer keeps it) gives the default;
+  // keep: false (an Undo that puts back a default choice) gives the default within Done too
+  const pick = (it) => [it.choice.option, it.choice.how];
+  need('e', { choice: { option: 'drop', how: 'picked' } });
+  assert.deepStrictEqual(pick(m.resolveItem(home, 'e', 'done', '')), ['keep', 'default']);
+  m.moveToFolder(home, 'e', 'done', {}, 'you', undefined, { option: 'drop' });
+  assert.deepStrictEqual(pick(m.moveToFolder(home, 'e', 'done', {})), ['drop', 'picked']);
+  assert.deepStrictEqual(pick(m.moveToFolder(home, 'e', 'done', {}, 'you', undefined, { keep: false })), ['keep', 'default']);
 });
 
 test('same view as the Python side', { skip: !process.env.PARITY_DIR && 'PARITY_DIR not set' }, () => {
