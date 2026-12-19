@@ -134,7 +134,7 @@ Moving a need (`waiting-on-you move`, or the extension): put the folder id in `f
 
 Where a need stands for its agent: `done`, `dismissed`, `archived` (any other resolved status), `delayed` (open, in a folder with `until`) or `open` (anywhere else). After each move (resolve, reopen, a folder, the inbox) the writer sets `choice` for where the need stands now:
 
-- `done`: the option chosen (`picked`), else the need's default (`default`), else none. An option can be given only when the need goes to `done`, and only one of its `options`; the writer checks it before it writes anything.
+- `done`: the option chosen (`picked`), else the need's default (`default`), else none. An option can be given only when the need goes to `done`, and only one of its `options`; the writer checks it before it writes anything (for every need of the move). A `picked` choice stays as it is when the need moves to `done` again with no option (within Done, or Undo putting it back), while that option is still one of its `options`.
 - `delayed`: the default (`for-now`, with `until`), else none.
 - anywhere else: none (the field is removed; `history` keeps the old one).
 
@@ -148,18 +148,21 @@ What the user did with a need, for the agent of the need's session. The folder n
 | `event` | `done`, `dismissed`, `archived`, `delayed`, or `reopened` (back from one of these into the list) |
 | `choice` | the need's `choice`, when it has one |
 | `until` | `delayed`: the date it comes back |
-| `note` | the note given (done, dismissed, archived) or the reason (delayed), at most 300 characters |
-| `was` | `reopened`: the event the agent was told before |
+| `note` | the note given with this change (`done --note`, `move --note`, the form's note), else the folder's own `note` or `reason` value; at most 300 characters |
+| `known` | what the agent knew about the need before this signal: the last event it was told or made itself (`""` when none, or when that was `reopened`) |
+| `was` | `reopened`: `known`, the event that no longer stands |
 | `pending` | `true` while the agent has not been told |
-| `told` | when the agent was told; empty while it was not |
+| `told` | when the agent was told (or made the change itself); empty while it was not |
 | `by`, `at` | who made the change, and when |
+
+What the agent knows from a signal file: its `event` when `told` is set (none when that event is `reopened`), else its `known`. Each new signal carries that forward in `known`, so a pending signal that replaces one the agent was told does not hide what the agent was told.
 
 Rules:
 
 1. A move from `open` to `open` (the inbox to a folder that does not delay, for example) writes nothing. A need without a session writes nothing.
-2. A move to `done`, `dismissed`, `archived` or `delayed` writes the signal with `pending: true`. When the writer runs in the need's own session (`$WAITING_ON_YOU_SESSION` names it), the agent made the change itself: the signal is not pending (`told` is now), and no file is made when there was none.
-3. A move back to `open` writes `reopened` only when a signal exists. When the agent was told about the earlier event (`told` is set), the signal is pending (not when the agent made this change itself, as in rule 2). When the agent was not told, the signal is withdrawn: `pending: false` and `told` empty (there is nothing to take back). Signal files are never deleted.
-4. **Telling the agent.** On SessionStart and UserPromptSubmit, the hook prints the session's pending signals to stdout, one line for each need, oldest first. Claude Code and Codex add that output to the agent's context. One message holds at most 15 signals and about 4,000 characters, and the rest wait for the next event. Then the hook sets `pending: false` and `told` on each signal it printed, unless a newer signal replaced the file in the meantime (`at` or `event` changed). Other events print nothing. `waiting-on-you decisions` prints the same text for a session on demand, and also marks the signals told (`--peek` does not).
+2. A move to `done`, `dismissed`, `archived` or `delayed` writes the signal with `pending: true`. When the agent made the change itself, the signal is written as told: `pending: false`, `told` now. The agent made it when the writer runs in the need's own session (`$WAITING_ON_YOU_SESSION` names it; Claude Code sessions have it), or when it adds a need, or updates one by key, straight into a folder (`add --folder`). A writer that acts for the user (the VS Code extension) is never the agent: it does not use `$WAITING_ON_YOU_SESSION`.
+3. A move back to `open` writes `reopened`. When the agent knows something about the need (above), the signal is pending, with `was` (not pending when the agent made this change itself, as in rule 2). When it knows nothing, an existing signal is withdrawn: `pending: false`, `told` and `known` empty (there is nothing to take back); with no signal file, nothing is written. Signal files are never deleted.
+4. **Telling the agent.** On SessionStart and UserPromptSubmit, the hook prints the session's pending signals to stdout, one line for each need, oldest first. Claude Code and Codex add that output to the agent's context. One message holds at most 15 signals and about 4,000 characters (each line at most 1,000), and the rest wait for the next event. Then the hook sets `pending: false` and `told` on each signal it printed, unless a newer signal replaced the file in the meantime (`at` or `event` changed). Other events print nothing. `waiting-on-you decisions` prints the same text for a session on demand, and also marks the signals told; it does not with `--peek`, or when it only guessed the session from the folder (no `--session` and no `$WAITING_ON_YOU_SESSION`).
 
 ## session-folders/<id>.json (1.2)
 

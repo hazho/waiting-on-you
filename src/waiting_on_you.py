@@ -83,6 +83,7 @@ MAX_OPTIONS = 12
 TELL_EVENTS = ("SessionStart", "UserPromptSubmit")
 MAX_TOLD = 15  # signals in one hook message; the rest wait for the next one
 MAX_TOLD_CHARS = 4000  # under Claude Code's 10,000 characters and Codex's ~2,500 tokens for hook output
+MAX_TOLD_LINE = 1000  # one need's line in that message
 IDLE_HOURS = 12
 STALE_PERMISSION_SECONDS = 5
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
@@ -558,7 +559,7 @@ def add_item(home: Path, *, kind: str, title: str, detail: str = "", refs=(), ke
         existing.setdefault("history", []).append({"at": now, "what": f"updated by {by or 'agent'}"})
         write_json(item_path(home, "open", existing["id"]), existing)
         if folder:
-            existing = move_item(home, existing["id"], folder, values, by=by, tell=False)
+            existing = move_item(home, existing["id"], folder, values, by=by, own=True)
         return existing, False
     options, default = with_default(options or [], default)
     item = {
@@ -586,8 +587,8 @@ def add_item(home: Path, *, kind: str, title: str, detail: str = "", refs=(), ke
         "history": [{"at": now, "what": f"added by {by or 'agent'}"}],
     }
     write_json(item_path(home, "open", item["id"]), item)
-    if folder:  # the agent put it there itself: nothing to tell it
-        item = move_item(home, item["id"], folder, values, by=by, tell=False)
+    if folder:  # the agent put it there itself: its signal is written as told
+        item = move_item(home, item["id"], folder, values, by=by, own=True)
     return item, True
 
 
@@ -612,7 +613,7 @@ def resolve_item(home: Path, ref: str, status: str = "done", note: str = "", by:
     dst = item_path(home, "resolved", item["id"])
     dst.parent.mkdir(parents=True, exist_ok=True)
     replace_file(src, dst)
-    signal_agent(home, item, before, folders_by_id, by, now)
+    signal_agent(home, item, before, folders_by_id, by, now, note=note or "")
     return item
 
 
@@ -759,11 +760,12 @@ def find_any_item(home: Path, ref: str, project: str | None = None):
 
 def move_item(home: Path, ref: str, folder_ref: str | None, values: dict | None = None, by: str | None = None,
               project: str | None = None, today: str | None = None, option: str | None = None,
-              tell: bool = True) -> dict:
+              note: str | None = None, own: bool = False) -> dict:
     """Put a need in a folder ('inbox' takes it out of every folder). Done and Archived resolve it;
     any other folder keeps it open. Its values for each folder are kept under fields[<folder id>].
     Done records the option chosen (option), else the need's default; Delayed records the default for now.
-    tell=False writes no signal for the session's agent (it made the change itself)."""
+    note: a note given with the move (it becomes the need's note, and goes to the agent with the signal).
+    own=True: the agent of the need's session made the move itself (`add --folder`), so it is not told back."""
     item, where = find_any_item(home, ref, project)
     folders = load_folders(load_config(home))
     folders_by_id = {f["id"]: f for f in folders}
@@ -788,7 +790,11 @@ def move_item(home: Path, ref: str, folder_ref: str | None, values: dict | None 
         item["status"] = "open"
         item.pop("resolved", None)
         target = "open"
-    shown = ", ".join(f"{k}={v}" for k, v in (item["fields"].get(folder["id"], {}) if folder else {}).items() if v != "")
+    if note is not None:
+        item["note"] = str(note)
+    here = item["fields"].get(folder["id"], {}) if folder else {}
+    said = str(note) if note else str(here.get("note") or here.get("reason") or "")  # this move's note, for the agent
+    shown = ", ".join(f"{k}={v}" for k, v in here.items() if v != "")
     words = set_choice(item, folders_by_id, option, by, now)
     shown = "; ".join(x for x in (shown, words) if x)
     item["updated"] = now
@@ -800,8 +806,7 @@ def move_item(home: Path, ref: str, folder_ref: str | None, values: dict | None 
         dst = item_path(home, target, item["id"])
         dst.parent.mkdir(parents=True, exist_ok=True)
         replace_file(src, dst)
-    if tell:
-        signal_agent(home, item, before, folders_by_id, by, now)
+    signal_agent(home, item, before, folders_by_id, by, now, note=said, own=own)
     return item
 
 
@@ -926,9 +931,14 @@ def folder_until(item: dict, folders_by_id: dict) -> str:
 def set_choice(item: dict, folders_by_id: dict, option: str | None, by: str | None, now: str) -> str:
     """The need's `choice` for where it stands now: done with the option picked ('picked'), else with its default
     ('default'); delayed with its default for now ('for-now', until the folder's date). Anywhere else, or with no
-    default, it has none. Returns a few words for the history ('' when it has none)."""
+    default, it has none. A picked choice stays as it is while the need stays done and no option is given (a
+    move within Done, or Undo putting it back). Returns a few words for the history ('' when it has none)."""
     place = item_place(item, folders_by_id)
     default = item_default(item)
+    prev = item.get("choice")
+    if place == "done" and option is None and isinstance(prev, dict) and prev.get("how") == "picked" \
+            and prev.get("option") in item_options(item):
+        return choice_words(prev)
     choice = None
     if place == "done" and (option or default):
         choice = {"option": option or default, "how": "picked" if option else "default"}
@@ -960,11 +970,26 @@ def signal_path(home: Path, sid: str, item_id: str) -> Path:
     return home / "signals" / safe_name(sid) / f"{safe_name(item_id)}.json"
 
 
-def signal_agent(home: Path, item: dict, before: str, folders_by_id: dict, by: str | None, now: str) -> dict | None:
+def signal_known(old) -> str:
+    """What the agent of a need last knew from its signal file: the event it was last told, or made itself ('' when
+    none, or when it last knew that the need is back in the list). A pending signal keeps it in `known`."""
+    if not isinstance(old, dict):
+        return ""
+    if old.get("told"):
+        event = old.get("event")
+        return event if isinstance(event, str) and event != "reopened" else ""
+    known = old.get("known")
+    return known if isinstance(known, str) else ""
+
+
+def signal_agent(home: Path, item: dict, before: str, folders_by_id: dict, by: str | None, now: str,
+                 note: str = "", own: bool = False) -> dict | None:
     """Write the signal that tells the need's session agent what happened to the need: done, dismissed, archived,
     delayed, or back in the list (reopened). One file per need holds the latest; it is `pending` until a hook (or
-    `decisions`) tells the agent. It is not pending when the agent made the change itself, and a need taken back
-    before its agent was told is withdrawn (nothing to tell). Returns the signal written, or None."""
+    `decisions`) tells the agent, and `known` keeps what the agent last knew meanwhile. A change the agent made itself
+    (own, or $WAITING_ON_YOU_SESSION) is written as told. A need back in the list is told only when the agent knew
+    something else about it; else its untold signal is withdrawn. note: the note given with this change.
+    Returns the signal written, or None."""
     sid = item.get("session") or ""
     after = item_place(item, folders_by_id)
     if not sid or before == after == "open":
@@ -972,26 +997,23 @@ def signal_agent(home: Path, item: dict, before: str, folders_by_id: dict, by: s
     path = signal_path(home, sid, item["id"])
     old = read_json(path)
     old = old if isinstance(old, dict) else None
-    mine = writer_is_agent(item)
+    mine = own or writer_is_agent(item)
+    known = signal_known(old)
     signal = {"session": sid, "item": item["id"], "key": item.get("key") or "", "title": item.get("title") or ""}
     if after == "open":
-        if old is None:
-            return None  # its agent was never told about this need: nothing to take back
-        knew = bool(old.get("told"))
-        signal.update({"event": "reopened", "was": old.get("event") or "", "pending": knew and not mine,
-                       "told": now if knew and mine else ""})
+        if not known:
+            if old is None:
+                return None  # its agent never heard of a change to this need: nothing to take back
+            signal.update({"event": "reopened", "pending": False, "told": "", "known": ""})  # withdrawn
+        else:
+            signal.update({"event": "reopened", "was": known, "pending": not mine, "told": now if mine else "",
+                           "known": known})
     else:
-        if mine and old is None:
-            return None
-        signal.update({"event": after, "pending": not mine, "told": now if mine else ""})
+        signal.update({"event": after, "pending": not mine, "told": now if mine else "", "known": known})
         if isinstance(item.get("choice"), dict):
             signal["choice"] = item["choice"]
         if after == "delayed":
             signal["until"] = folder_until(item, folders_by_id)
-            values = (item.get("fields") or {}).get(folder_of(item))
-            note = values.get("reason") if isinstance(values, dict) else ""
-        else:
-            note = item.get("note")
         if note:
             signal["note"] = str(note)[:300]
     signal.update({"by": by or "agent", "at": now})
@@ -1007,8 +1029,8 @@ def pending_signals(home: Path, sid: str) -> list:
 
 
 def signal_line(sig: dict) -> str:
-    """One line for the agent about one need."""
-    ref = sig.get("key") or sig.get("item") or "?"
+    """One line for the agent about one need (at most MAX_TOLD_LINE characters)."""
+    ref = str(sig.get("key") or sig.get("item") or "?")[:MAX_OPTION]
     event = sig.get("event") or ""
     choice = sig.get("choice") if isinstance(sig.get("choice"), dict) else {}
     opt = choice.get("option") or ""
@@ -1027,21 +1049,23 @@ def signal_line(sig: dict) -> str:
     elif event == "archived":
         what = "archived: put away; do nothing more about it"
     elif event == "reopened":
-        what = ("back in the user's list" + (f'; what you were told before ("{sig["was"]}") no longer stands' if sig.get("was") else "")
+        what = ("back in the user's list" + (f'; what you knew before ("{sig["was"]}") no longer stands' if sig.get("was") else "")
                 + "; wait for the user")
     else:
-        what = event or "changed"
-    note = f' Note: "{sig["note"]}"' if sig.get("note") else ""
-    return f'- "{sig.get("title") or "?"}" ({ref}): {what}.{note}'
+        what = str(event or "changed")
+    note = f' Note: "{str(sig["note"])[:300]}"' if sig.get("note") else ""
+    return f'- "{str(sig.get("title") or "?")[:MAX_TITLE]}" ({ref}): {what}.{note}'[:MAX_TOLD_LINE]
 
 
 def tell_text(signals: list, limit: int | None = None, max_chars: int | None = None) -> tuple[str, list]:
-    """The message for an agent, and the signals in it (with a limit, the rest wait for the next message)."""
+    """The message for an agent, and the signals in it (with a limit, the rest wait for the next message;
+    max_chars keeps room for the line that says how many)."""
     head = f"{NAME}: the user acted on needs you recorded (`waiting-on-you show KEY` shows one):"
     lines, shown, size = [head], [], len(head)
+    room = (max_chars - 80) if max_chars else None
     for sig in signals:
         line = signal_line(sig)
-        if (limit and len(shown) >= limit) or (max_chars and shown and size + len(line) + 1 > max_chars):
+        if (limit and len(shown) >= limit) or (room and shown and size + len(line) + 1 > room):
             break
         lines.append(line)
         shown.append(sig)
@@ -1116,9 +1140,10 @@ def session_folder_state(record: dict | None, folders_by_id: dict, today: str):
 
 def move_session(home: Path, session_ref: str, folder_ref: str | None, values: dict | None = None,
                  note: str | None = None, priority: str | None = None, due: str | None = None,
-                 by: str | None = None, today: str | None = None) -> tuple[dict, list]:
+                 by: str | None = None, today: str | None = None, picks: dict | None = None) -> tuple[dict, list]:
     """Put a whole session in a folder: every open need of it moves there (with the same values, priority,
-    due date and note), and the session itself is recorded in session-folders/. 'inbox' takes it out."""
+    due date and note), and the session itself is recorded in session-folders/. 'inbox' takes it out.
+    picks: need id -> the option chosen for it, when the folder is Done (checked before anything is written)."""
     sid = find_session(home, session_ref)["id"]
     folders = load_folders(load_config(home))
     to_inbox = (folder_ref or INBOX).strip().lower() == INBOX
@@ -1138,13 +1163,17 @@ def move_session(home: Path, session_ref: str, folder_ref: str | None, values: d
     if folder:  # checks the values once, before anything is written; every need then gets the same values
         current = record["fields"].get(folder["id"])
         shared = record["fields"][folder["id"]] = apply_fields(folder, current if isinstance(current, dict) else None, values, today)
+    needs = [it for it in load_items(home, "open") if it.get("session") == sid]
+    picks = picks or {}
+    for it in needs:
+        check_option(it, picks.get(it["id"]), (folder or {}).get("resolves") == "done")
     moved = []
-    for it in load_items(home, "open"):
-        if it.get("session") == sid:
-            move_item(home, it["id"], folder["id"] if folder else INBOX, shared, by=by, today=today)
-            if note is not None or priority or due is not None:
-                edit_item(home, it["id"], due=due, priority=priority or None, note=note, by=by)
-            moved.append(it["id"])
+    for it in needs:
+        move_item(home, it["id"], folder["id"] if folder else INBOX, shared, by=by, today=today,
+                  option=picks.get(it["id"]), note=note)
+        if priority or due is not None:
+            edit_item(home, it["id"], due=due, priority=priority or None, by=by)
+        moved.append(it["id"])
     now = utc_now()
     record.update({"session": sid, "folder": folder["id"] if folder else "", "updated": now})
     if note is not None:
@@ -1687,6 +1716,13 @@ def cmd_add(args, home: Path) -> int:
 
 
 def cmd_resolve(args, home: Path, status: str) -> int:
+    option = getattr(args, "option", None)
+    if option is not None:  # every need must offer it: checked before any need is written
+        for ref in args.ref:
+            item = find_item(home, ref, "open", args.project)
+            if not item:
+                raise LookupError(f"no open item with id or key {ref!r}")
+            check_option(item, option, status == "done")
     for ref in args.ref:
         item = resolve_item(home, ref, status=status, note=args.note or "", by=args.by, project=args.project,
                             option=getattr(args, "option", None))
@@ -1723,11 +1759,16 @@ def cmd_show(args, home: Path) -> int:
 
 
 def cmd_decisions(args, home: Path) -> int:
-    """What the user did with this session's needs that its agent has not been told yet; then they count as told."""
-    ref = args.session or os.environ.get("WAITING_ON_YOU_SESSION") or guess_session(home, os.getcwd())
+    """What the user did with this session's needs that its agent has not been told yet; then they count as told.
+    A session guessed from the folder (no --session, no $WAITING_ON_YOU_SESSION) is only peeked at: the guess can
+    name another agent's session, whose hook must still tell it."""
+    given = args.session or os.environ.get("WAITING_ON_YOU_SESSION")
+    ref = given or guess_session(home, os.getcwd())
     if not ref:
         raise LookupError("no session found; pass --session")
     sid = find_session(home, ref)["id"]
+    if not given and not args.json:
+        print(f"(session {sid[:8]}, guessed from this folder: shown, not counted as told; pass --session {sid[:8]} to count them)")
     signals = pending_signals(home, sid)
     if args.json:
         print(json.dumps(signals, ensure_ascii=False, indent=1))
@@ -1735,7 +1776,7 @@ def cmd_decisions(args, home: Path) -> int:
         print(tell_text(signals)[0])
     else:
         print(f"{NAME}: nothing new from the user for session {sid[:8]}.")
-    if signals and not args.peek:
+    if signals and given and not args.peek:
         mark_told(home, signals)
     return 0
 
@@ -1755,11 +1796,10 @@ def cmd_move(args, home: Path) -> int:
     due = getattr(args, "due", None)
     if due is not None:  # checked before any need is written
         due = "none" if due.strip().lower() in ("", "none") else parse_date(due)
-    for ref in args.ref:
-        item = move_item(home, ref, args.folder, values, by=args.by, project=args.project)
-        if getattr(args, "note", None) is not None or getattr(args, "priority", None) or due is not None:
-            item = edit_item(home, item["id"], due=due, priority=getattr(args, "priority", None),
-                             note=getattr(args, "note", None), by=args.by)
+    for ref in args.ref:  # the note goes with the move, so the agent's signal carries it
+        item = move_item(home, ref, args.folder, values, by=args.by, project=args.project, note=getattr(args, "note", None))
+        if getattr(args, "priority", None) or due is not None:
+            item = edit_item(home, item["id"], due=due, priority=getattr(args, "priority", None), by=args.by)
         words = choice_words(item.get("choice"))
         print(f"{item['id']} -> {item.get('folder') or 'inbox'}: {item['title']}" + (f" ({words})" if words else ""))
     return 0

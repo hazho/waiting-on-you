@@ -327,7 +327,9 @@ function writeItem(home, found, item, target) {
 
 // Puts a need in a folder ("inbox" takes it out). Done and Archived resolve it; any other folder keeps it open.
 // Done records the option chosen (option), else the need's default; Delayed records the default for now.
-function moveToFolder(home, id, folderRef, values, by = 'you', today, option) {
+// note: a note given with the move (it becomes the need's note, and goes to the agent with the signal).
+// own: the agent of the need's session made the move itself, so it is not told back.
+function moveToFolder(home, id, folderRef, values, by = 'you', today, { option, note, own = false } = {}) {
   const found = findItemFile(home, id);
   if (!found) return null;
   const folders = loadFolders(readJson(path.join(home, 'config.json')) || {});
@@ -354,13 +356,16 @@ function moveToFolder(home, id, folderRef, values, by = 'you', today, option) {
     it.status = 'open';
     delete it.resolved;
   }
-  const fieldsShown = folder ? Object.entries(it.fields[folder.id]).filter(([, v]) => v !== '').map(([k, v]) => `${k}=${v}`).join(', ') : '';
+  if (note !== undefined && note !== null) it.note = String(note);
+  const here = folder ? it.fields[folder.id] : {};
+  const said = note ? String(note) : String(here.note || here.reason || ''); // this move's note, for the agent
+  const fieldsShown = Object.entries(here).filter(([, v]) => v !== '').map(([k, v]) => `${k}=${v}`).join(', ');
   const shown = [fieldsShown, setChoice(it, foldersById, option, by, now)].filter(Boolean).join('; ');
   it.updated = now;
   if (!Array.isArray(it.history)) it.history = [];
   it.history.push({ at: now, what: `moved to ${folder ? folder.name : 'Inbox'} by ${by}${shown ? ` (${shown})` : ''}` });
   writeItem(home, found, it, target);
-  signalAgent(home, it, before, foldersById, by, now);
+  signalAgent(home, it, before, foldersById, by, now, { note: said, own });
   return it;
 }
 
@@ -465,9 +470,13 @@ function folderUntil(it, foldersById) {
 // The need's `choice` for where it stands now: done with the option picked ("picked"), else with its default
 // ("default"); delayed with its default for now ("for-now", until the folder's date). Anywhere else, or with
 // no default, it has none. Returns a few words for the history ('' when it has none).
+// A picked choice stays as it is while the need stays done and no option is given (a move within Done, or Undo).
 function setChoice(it, foldersById, option, by, now) {
   const place = itemPlace(it, foldersById);
   const def = itemDefault(it);
+  const prev = it.choice;
+  if (place === 'done' && (option === undefined || option === null) && prev && typeof prev === 'object'
+    && prev.how === 'picked' && itemOptions(it).includes(prev.option)) return choiceWords(prev);
   let choice = null;
   if (place === 'done' && (option || def)) choice = { option: option || def, how: option ? 'picked' : 'default' };
   else if (place === 'delayed' && def) choice = { option: def, how: 'for-now', until: folderUntil(it, foldersById) };
@@ -495,34 +504,39 @@ function readSignal(home, sid, id) {
   return s && typeof s === 'object' && !Array.isArray(s) ? s : null;
 }
 
+// What the agent of a need last knew from its signal file: the event it was last told, or made itself ('' when
+// none, or when it last knew that the need is back in the list). A pending signal keeps it in `known`.
+function signalKnown(old) {
+  if (!old || typeof old !== 'object' || Array.isArray(old)) return '';
+  if (old.told) return typeof old.event === 'string' && old.event !== 'reopened' ? old.event : '';
+  return typeof old.known === 'string' ? old.known : '';
+}
+
 // Writes the signal that tells the need's session agent what happened to the need: done, dismissed, archived,
 // delayed, or back in the list (reopened). One file per need holds the latest; it is pending until a hook (or
-// `decisions`) tells the agent. Not pending when the agent made the change itself; a need taken back before its
-// agent was told is withdrawn (nothing to tell).
-function signalAgent(home, it, before, foldersById, by, now) {
+// `decisions`) tells the agent, and `known` keeps what the agent last knew meanwhile. A change the agent made
+// itself (own, or $WAITING_ON_YOU_SESSION) is written as told. A need back in the list is told only when the agent
+// knew something else about it; else its untold signal is withdrawn. note: the note given with this change.
+function signalAgent(home, it, before, foldersById, by, now, { note = '', own = false } = {}) {
   const sid = it.session || '';
   const after = itemPlace(it, foldersById);
   if (!sid || (before === 'open' && after === 'open')) return null;
   const file = signalFile(home, sid, it.id);
   const old = readSignal(home, sid, it.id);
-  const mine = writerIsAgent(it);
+  const mine = own || writerIsAgent(it);
+  const known = signalKnown(old);
   const signal = { session: sid, item: it.id, key: it.key || '', title: it.title || '' };
   if (after === 'open') {
-    if (!old) return null; // its agent was never told about this need: nothing to take back
-    const knew = Boolean(old.told);
-    Object.assign(signal, { event: 'reopened', was: old.event || '', pending: knew && !mine, told: knew && mine ? now : '' });
-  } else {
-    if (mine && !old) return null;
-    Object.assign(signal, { event: after, pending: !mine, told: mine ? now : '' });
-    if (it.choice && typeof it.choice === 'object' && !Array.isArray(it.choice)) signal.choice = it.choice;
-    let note;
-    if (after === 'delayed') {
-      signal.until = folderUntil(it, foldersById);
-      const values = (it.fields || {})[folderOf(it)];
-      note = values && typeof values === 'object' ? values.reason : '';
+    if (!known) {
+      if (!old) return null; // its agent never heard of a change to this need: nothing to take back
+      Object.assign(signal, { event: 'reopened', pending: false, told: '', known: '' }); // withdrawn
     } else {
-      note = it.note;
+      Object.assign(signal, { event: 'reopened', was: known, pending: !mine, told: mine ? now : '', known });
     }
+  } else {
+    Object.assign(signal, { event: after, pending: !mine, told: mine ? now : '', known });
+    if (it.choice && typeof it.choice === 'object' && !Array.isArray(it.choice)) signal.choice = it.choice;
+    if (after === 'delayed') signal.until = folderUntil(it, foldersById);
     if (note) signal.note = String(note).slice(0, 300);
   }
   Object.assign(signal, { by, at: now });
@@ -578,7 +592,8 @@ function folderSessions(home, folderId) {
 // Puts a whole session in a folder: every open need of it moves there with the same values (and the note,
 // priority and due date when given), and the session is recorded in session-folders/. "inbox" takes it out.
 // Everything is checked before anything is written.
-function moveSessionToFolder(home, sessionId, folderRef, values, { note, priority, due, by = 'you', today } = {}) {
+// picks: need id -> the option chosen for it, when the folder is Done.
+function moveSessionToFolder(home, sessionId, folderRef, values, { note, priority, due, by = 'you', today, picks = {} } = {}) {
   const s = readJson(path.join(home, 'sessions', `${safeName(sessionId)}.json`));
   if (!s || !s.id) throw new Error(`no session "${sessionId}"`);
   const sid = s.id;
@@ -600,19 +615,20 @@ function moveSessionToFolder(home, sessionId, folderRef, values, { note, priorit
   const current = folder ? record.fields[folder.id] : null;
   if (folder) shared = record.fields[folder.id] = applyFields(folder, current && typeof current === 'object' && !Array.isArray(current) ? current : undefined, values, today);
   const changes = {};
-  if (note !== undefined && note !== null) changes.note = String(note);
   if (priority) changes.priority = priority;
   if (dueValue !== undefined) changes.due = dueValue;
+  const given = note !== undefined && note !== null ? String(note) : undefined;
+  const needs = readDir(path.join(home, 'items', 'open')).filter((it) => it.session === sid);
+  for (const it of needs) checkOption(it, picks[it.id], Boolean(folder && folder.resolves === 'done'));
   const moved = [];
-  for (const it of readDir(path.join(home, 'items', 'open'))) {
-    if (it.session !== sid) continue;
-    moveToFolder(home, it.id, folder ? folder.id : INBOX, shared, by, today);
+  for (const it of needs) {
+    moveToFolder(home, it.id, folder ? folder.id : INBOX, shared, by, today, { option: picks[it.id], note: given });
     if (Object.keys(changes).length) editItem(home, it.id, changes, by);
     moved.push(it.id);
   }
   const now = isoNow();
   Object.assign(record, { session: sid, folder: folder ? folder.id : '', updated: now });
-  if (changes.note !== undefined) record.note = changes.note;
+  if (given !== undefined) record.note = given;
   if (!Array.isArray(record.history)) record.history = [];
   record.history.push({ at: now, what: `moved to ${folder ? folder.name : 'Inbox'} by ${by} (${moved.length} needs)` });
   writeJsonAtomic(file, record);
@@ -855,7 +871,7 @@ function resolveItem(home, id, outcome, note, by = 'you', option) {
     const words = setChoice(cur, foldersById, option, by, now);
     cur.history.push({ at: now, what: `${outcome} by ${by}${words ? ` (${words})` : ''}${note ? `: ${note}` : ''}` });
   });
-  if (it) signalAgent(home, it, before, foldersById, by, it.updated);
+  if (it) signalAgent(home, it, before, foldersById, by, it.updated, { note: note || '' });
   return it;
 }
 

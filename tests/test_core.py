@@ -801,7 +801,7 @@ class Decisions(StoreCase):
         self.hook("Stop")
         it = self.need(options=["keep", " drop  it ", "keep"], default="rename")
         self.assertEqual((it["options"], it["default"]), (["keep", "drop it", "rename"], "rename"))
-        it = self.need(options=["a", "b"])  # same key: new options; the old default is not one of them any more
+        it = self.need(options=["a", "b"], default=None)  # same key: new options; the old default is not among them
         self.assertEqual((it["options"], it["default"]), (["a", "b"], ""))
         it = self.need(options=None, default="b")
         self.assertEqual((it["options"], it["default"]), (["a", "b"], "b"))
@@ -893,18 +893,83 @@ class Decisions(StoreCase):
         text = self.tell()[1]
         self.assertIn("(a): dismissed: no longer needed; do nothing more about it.", text)
         self.assertIn('(b): archived: put away; do nothing more about it. Note: "old"', text)
-        # the session's own agent marks its need done: it knows, so nothing is written for it
+        # the session's own agent marks its need done: it knows, so its signal is written as told
         with mock.patch.dict(os.environ, {"WAITING_ON_YOU_SESSION": "s1"}):
             woy.resolve_item(self.home, "c")
-        self.assertIsNone(self.signal(c))
-        # a need the agent adds straight into a folder gives it no signal either
+        self.assertEqual((self.signal(c)["event"], self.signal(c)["pending"], bool(self.signal(c)["told"])), ("done", False, True))
+        # ... so when the user brings it back, the agent is told its done no longer stands
+        woy.reopen_item(self.home, "c", by="you")
+        self.assertEqual((self.signal(c)["event"], self.signal(c)["was"], self.signal(c)["pending"]), ("reopened", "done", True))
+        # a need the agent adds straight into a folder is its own change too
         d = self.need(key="d", folder="delayed", values={"delayed_to": "2999-01-01"})
         self.assertEqual(d["choice"]["how"], "for-now")
-        self.assertIsNone(self.signal(d))
+        self.assertEqual((self.signal(d)["pending"], bool(self.signal(d)["told"])), (False, True))
         # a need with no session has no agent to tell
         e = woy.add_item(self.home, kind="action", title="Orphan", session="", project="Proj", cwd=self.root)[0]
         woy.resolve_item(self.home, e["id"], by="you")
         self.assertEqual(sorted(p.name for p in (self.home / "signals").iterdir()), ["s1"])
+
+    def test_what_the_agent_knew_survives_an_untold_signal(self):
+        self.hook("Stop")
+        it = self.need()
+        woy.resolve_item(self.home, "drop", by="you")
+        self.tell()  # the agent knows: done, "keep"
+        woy.reopen_item(self.home, "drop", by="you")  # pending: reopened
+        woy.resolve_item(self.home, "drop", by="you", option="drop")  # pending: done, "drop" (overwrites it)
+        self.assertEqual(self.signal(it)["known"], "done")
+        woy.move_item(self.home, "drop", "inbox", by="you")  # Undo: back in the list
+        sig = self.signal(it)
+        self.assertEqual((sig["event"], sig["was"], sig["pending"]), ("reopened", "done", True))
+        self.assertIn('what you knew before ("done") no longer stands', self.tell()[1])
+        # told that it is back: a done, then taken back again, is withdrawn
+        woy.resolve_item(self.home, "drop", by="you")
+        woy.move_item(self.home, "drop", "inbox", by="you")
+        self.assertEqual((self.signal(it)["pending"], self.signal(it)["known"]), (False, ""))
+        # told done; delayed and back before the next prompt: still told that done no longer stands
+        woy.resolve_item(self.home, "drop", by="you")
+        self.tell()
+        woy.move_item(self.home, "drop", "delayed", {"delayed_to": "2999-01-01"}, by="you")
+        woy.move_item(self.home, "drop", "inbox", by="you")
+        self.assertEqual((self.signal(it)["was"], self.signal(it)["pending"]), ("done", True))
+
+    def test_a_picked_option_and_a_note_go_with_the_move(self):
+        self.hook("Stop")
+        it = self.need()
+        woy.resolve_item(self.home, "drop", by="you", option="drop")
+        moved = woy.move_item(self.home, "drop", "done", {"note": "and the backups"}, by="you")  # within Done
+        self.assertEqual((moved["choice"]["option"], moved["choice"]["how"]), ("drop", "picked"))
+        self.assertEqual(self.signal(it)["note"], "and the backups")
+        woy.move_item(self.home, "drop", "inbox", by="you")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(woy.main(["move", "drop", "archived", "--note", "a copy of #12", "--by", "you"]), 0)
+        self.assertEqual((self.signal(it)["event"], self.signal(it)["note"]), ("archived", "a copy of #12"))
+        b = self.need(key="b")
+        woy.move_session(self.home, "s1", "delayed", {"delayed_to": "2999-01-01"}, note="after the freeze", by="you")
+        self.assertEqual(self.signal(b)["note"], "after the freeze")
+
+    def test_checks_before_writing_and_a_guessed_session(self):
+        self.hook("Stop")
+        self.need(key="a")
+        woy.add_item(self.home, kind="decision", title="Other", key="b", session="s1", cwd=self.root, options=["x", "y"])
+        with redirect_stdout(io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertEqual(woy.main(["done", "a", "b", "--option", "keep"]), 1)  # b does not offer it
+        self.assertIsNotNone(woy.find_item(self.home, "a"))  # a was not resolved either
+        with self.assertRaises(ValueError):
+            woy.move_session(self.home, "s1", "done", picks={woy.find_item(self.home, "b")["id"]: "keep"})
+        self.assertEqual(len(woy.load_items(self.home, "open")), 2)
+        record, moved = woy.move_session(self.home, "s1", "done", picks={woy.find_item(self.home, "b")["id"]: "y"}, by="you")
+        self.assertEqual(sorted(woy.find_item(self.home, k, "resolved")["choice"]["option"] for k in ("a", "b")), ["keep", "y"])
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(woy, "guess_session", return_value="s1"):
+            self.assertEqual(woy.main(["decisions"]), 0)
+        self.assertIn("guessed from this folder", out.getvalue())
+        self.assertEqual(len(woy.pending_signals(self.home, "s1")), 2)  # only peeked at
+        # a hand-edited signal with a huge title and key still gives a short line
+        long_sig = {"session": "s1", "item": "x", "key": "k" * 5000, "title": "t" * 5000, "event": "done", "pending": True,
+                    "note": "n" * 5000, "at": "2026-01-01T00:00:00Z"}
+        self.assertLessEqual(len(woy.signal_line(long_sig)), woy.MAX_TOLD_LINE)
+        text, shown = woy.tell_text([long_sig] * 10, woy.MAX_TOLD, woy.MAX_TOLD_CHARS)
+        self.assertLessEqual(len(text), woy.MAX_TOLD_CHARS)
 
     def test_the_hook_tells_the_agent_on_its_next_prompt(self):
         self.hook("Stop")

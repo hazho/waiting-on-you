@@ -773,6 +773,9 @@ async function findPython() {
 // ------------------------------------------------------------------ activation
 
 function activate(context) {
+  // The extension acts for the user, never as an agent. A VS Code started from an agent's shell can inherit that
+  // session's id; with it, the user's Done would count as the agent's own change and the agent would not be told.
+  delete process.env.WAITING_ON_YOU_SESSION;
   const state = TREE_STATE;
   const needs = new NeedsProvider(state);
   const docs = new DocsProvider();
@@ -943,12 +946,13 @@ function activate(context) {
     refresh();
   };
 
-  // restore: the values the form changed, as they were before (Undo puts them back too).
-  const afterMove = async (moved, previous, label, restore) => {
+  // restore: the values the form changed, as they were before (Undo puts them back too). picked: the option the
+  // user had chosen when the need was in Done before, so Undo puts that choice back, not the default.
+  const afterMove = async (moved, previous, label, restore, picked) => {
     refresh();
     if (!moved) { vscode.window.showWarningMessage('Waiting On You: this need is gone from the store.'); return; }
     await noticeAfter(moved, label, () => {
-      m.moveToFolder(storeHome(), moved.id, previous || m.INBOX, {});
+      m.moveToFolder(storeHome(), moved.id, previous || m.INBOX, {}, 'you', undefined, { option: previous === 'done' ? picked : undefined });
       if (restore && Object.keys(restore).length) m.editItem(storeHome(), moved.id, restore);
     });
   };
@@ -957,10 +961,11 @@ function activate(context) {
     if (!node || !node.it) return;
     const it = node.it;
     const previous = m.folderOf(it) || m.INBOX;
+    const picked = previous === 'done' && it.choice && it.choice.how === 'picked' ? it.choice.option : undefined;
     const target = folderId || await pickFolder(`"${it.title}"`, { exclude: m.folderOf(it) });
     if (!target) return;
     try {
-      if (target === m.INBOX) { await afterMove(m.moveToFolder(storeHome(), it.id, m.INBOX, {}), previous, 'moved to Inbox'); return; }
+      if (target === m.INBOX) { await afterMove(m.moveToFolder(storeHome(), it.id, m.INBOX, {}), previous, 'moved to Inbox', {}, picked); return; }
       const result = await folderForm({
         subject: `"${it.title}"`, folderId: target, current: (fid) => folderValues(it, fid), it,
         basic: { note: it.note || '', priority: it.priority || 'normal', due: it.due || '', depends_on: it.depends_on || [], related_to: it.related_to || [] },
@@ -969,9 +974,10 @@ function activate(context) {
       const before = { note: it.note || '', priority: it.priority || 'normal', due: it.due || '', depends_on: it.depends_on || [], related_to: it.related_to || [] };
       const restore = {};
       for (const k of Object.keys(result.changes)) restore[k] = before[k];
-      const moved = m.moveToFolder(storeHome(), it.id, result.folder.id, result.values, 'you', undefined, result.option);
-      if (moved && Object.keys(result.changes).length) m.editItem(storeHome(), it.id, result.changes);
-      await afterMove(moved, previous, `moved to ${result.folder.name}`, restore);
+      const { note, ...rest } = result.changes; // the note goes with the move, so the agent's signal carries it
+      const moved = m.moveToFolder(storeHome(), it.id, result.folder.id, result.values, 'you', undefined, { option: result.option, note });
+      if (moved && Object.keys(rest).length) m.editItem(storeHome(), it.id, rest);
+      await afterMove(moved, previous, `moved to ${result.folder.name}`, restore, picked);
     } catch (err) {
       vscode.window.showErrorMessage(`Waiting On You: ${err.message}`);
     }
@@ -997,7 +1003,17 @@ function activate(context) {
         current: (fid) => (record.fields || {})[fid], basic: { note: record.note || '', priority: '', due: '' },
       });
       if (!result) return;
-      const { moved } = m.moveSessionToFolder(home, s.id, result.folder.id, result.values, result.changes);
+      // Done: a need with options and no default needs its option, as Done on the need alone asks for it
+      const picks = {};
+      if (result.folder.resolves === 'done') {
+        for (const it of m.readDir(path.join(home, 'items', 'open')).filter((x) => x.session === s.id)) {
+          if (!m.itemOptions(it).length || m.itemDefault(it)) continue;
+          const option = await pickOption(it, `"${it.title}" has no default: which option? (Escape cancels the move)`);
+          if (!option) return;
+          picks[it.id] = option;
+        }
+      }
+      const { moved } = m.moveSessionToFolder(home, s.id, result.folder.id, result.values, { ...result.changes, picks });
       refresh();
       vscode.window.showInformationMessage(`Waiting On You: session "${sessionTitle(s)}" moved to ${result.folder.name} (${moved.length} need${moved.length === 1 ? '' : 's'} with it).`, 'Show folders')
         .then((pick) => { if (pick) vscode.commands.executeCommand('waitingOnYou.folders.focus'); });

@@ -80,7 +80,7 @@ function walk(provider, node, depth = 0) {
 test('the extension activates and draws every view', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-ext-'));
   process.env.WAITING_ON_YOU_HOME = home;
-  delete process.env.WAITING_ON_YOU_SESSION; // the extension acts for the user: its changes are told to the agents
+  process.env.WAITING_ON_YOU_SESSION = 's1'; // as if VS Code was started from an agent's shell: activate() clears it
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const write = (rel, obj) => { fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true }); fs.writeFileSync(path.join(home, rel), JSON.stringify(obj)); };
   write('config.json', { version: 1, projects: [{ name: 'Shop', root: '/w/shop', docs: { Plans: 'plans/*.md' } }],
@@ -99,6 +99,7 @@ test('the extension activates and draws every view', async () => {
   const context = { subscriptions: [], extensionPath: path.join(__dirname, '..'),
     globalState: { get: (k) => memento.get(k), update: (k, v) => { memento.set(k, v); return Promise.resolve(); } } };
   ext.activate(context);
+  assert.strictEqual(process.env.WAITING_ON_YOU_SESSION, undefined, 'the extension acts for the user, never as an agent');
   try {
     for (const layout of ['projects/sessions/needs', 'projects/needs', 'needs']) {
       settings.layout = layout;
@@ -284,6 +285,24 @@ test('the extension activates and draws every view', async () => {
     assert.match(i7md, /\*\*Choice:\*\* option "keep", the default/);
     assert.match(i7md, /Its agent is told on its next prompt: done\./);
     assert.match(preview('session', 's1'), /## To tell the agent \(4\)/);
+    // Restore a need whose option was picked, then Undo: the picked option comes back, not the default.
+    const doneRow = walk(trees['waitingOnYou.folders']).find((r) => r.kind === 'item' && r.it.id === 'i8');
+    assert.strictEqual(doneRow.treeItem.contextValue, 'fitem-resolved');
+    answers.info.push((text, buttons) => { assert.match(text, /moved to Inbox/); return buttons[0]; });
+    await commands['waitingOnYou.restore'](doneRow);
+    const undone8 = read('items/resolved/i8.json');
+    assert.deepStrictEqual([undone8.choice.option, undone8.choice.how], ['9090', 'picked']);
+    // A whole session to Done: a need with options and no default asks for its option.
+    decision('i11', 'theme', 'Which theme?', ['light', 'dark'], '');
+    decision('i12', 'cache', 'Keep the cache?', ['keep', 'clear'], 'keep');
+    for (const id of ['i11', 'i12']) write(`items/open/${id}.json`, { ...read(`items/open/${id}.json`), project: 'Blog', session: 's3' });
+    await commands['waitingOnYou.refresh']();
+    const s3row = walk(trees['waitingOnYou.needs']).find((r) => r.kind === 'session' && r.e.session.id === 's3');
+    answers.pick.push(row('done'), row('save'), (items) => { assert.deepStrictEqual(items.map((x) => x.label), ['light', 'dark']); return items[1]; });
+    await commands['waitingOnYou.sessionToFolder'](s3row);
+    const i11 = read('items/resolved/i11.json');
+    const i12 = read('items/resolved/i12.json');
+    assert.deepStrictEqual([i11.choice.option, i11.choice.how, i12.choice.option, i12.choice.how], ['dark', 'picked', 'keep', 'default']);
     assert.deepStrictEqual(answers, { pick: [], input: [], info: [] }, 'every prepared answer was used');
     assert.deepStrictEqual(errors, [], 'no error was shown');
   } finally {

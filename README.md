@@ -29,7 +29,7 @@ Status bar, every window:   (bell) 4 waiting
 
 ## How it knows
 
-Two feeders fill one store (`~/.waiting-on-you`):
+Two feeders fill one store (`~/.waiting-on-you`), and the hook carries your answers back:
 
 1. **Hooks, with no work by the agent.** Claude Code and Codex call the hook at each session event. It records the session's state (working, idle, waiting on a permission prompt, closed), its first prompt as a title, and its last message.
 2. **Explicit needs, from the agent.** When an agent needs something only you can give, it runs `waiting-on-you add`. The need stays until you or the agent mark it done, across turns and sessions.
@@ -107,7 +107,7 @@ The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` know
 | `add --kind K --title T [--key] [--ref] [--detail] [--option O]... [--default O]` | add a need, or update the open one with the same key; `--option` (repeatable) gives the answers to choose from, `--default` the one that applies when the need is marked done without a choice |
 | `done KEY [--note] [--option O]` / `dismiss KEY` / `reopen KEY` | resolve a need (with an option, or its default), or bring it back |
 | `show KEY [--json]` | one need: where it stands, its options and the choice made |
-| `decisions [--session S] [--peek] [--json]` | what the user did with this session's needs since its agent was last told (then they count as told; `--peek` does not count them) |
+| `decisions [--session S] [--peek] [--json]` | what the user did with this session's needs since its agent was last told. Then they count as told, except with `--peek`, or when the session was only guessed from the folder |
 | `delay KEY --to DATE [--reason]` | put a need away until a date (`2026-12-20`, `tomorrow`, `3d`, `2w`); it comes back by itself |
 | `archive KEY [--reason]` / `move KEY FOLDER [--set K=V] [--note] [--priority] [--due]` | put a need in a folder (`inbox` takes it out) |
 | `move-session SESSION FOLDER [--set K=V] [--note] [--priority] [--due]` | put a whole session in a folder, with all its open needs (`inbox` takes it out) |
@@ -121,7 +121,7 @@ The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` know
 | `setup claude-code\|codex [--remove] [--dry-run]` | connect an agent tool |
 | `doctor` | check the store, the hook script and each tool's hooks |
 
-In VS Code: click a session to read its last message; the open icon opens it in Claude Code; **Reply** opens it with "Re ..." typed in; **Done**, **Dismiss** and **Undo** on each need. A need with options shows its default (`default: keep`). **Done** records the default, and **Choose an option...** records another (a need with no default asks for one). The notice after it has **Tell the agent now**, which opens the session with your answer typed in. Otherwise the agent is told on its next prompt, and until then the session row shows "1 to tell the agent". Codex sessions get their `codex resume` command copied. **Reply** on a need with no session offers a new chat in its project's folder with "Re ..." typed in (when that folder is not open in this window, the text is copied and the folder can be opened in a new window), or attaches the need to one of the project's sessions. A project row has **Start a chat in this project**.
+In VS Code: click a session to read its last message; the open icon opens it in Claude Code; **Reply** opens it with "Re ..." typed in; **Done**, **Dismiss** and **Undo** on each need. A need with options shows its default (`default: keep`). **Done** records the default, and **Choose an option...** records another (a need with no default asks for one). The notice after it has **Tell the agent now**, which opens the session with your answer typed in. Otherwise the agent is told on its next prompt, and until then the session's row, while it is in the list, shows "1 to tell the agent". **Add session to folder...** with Done asks for the option of each need that has no default. Codex sessions get their `codex resume` command copied. **Reply** on a need with no session offers a new chat in its project's folder with "Re ..." typed in (when that folder is not open in this window, the text is copied and the folder can be opened in a new window), or attaches the need to one of the project's sessions. A project row has **Start a chat in this project**.
 
 A chat resumed in another folder (after you moved a project, for example) moves to that folder's project when it starts again. Its needs keep their project.
 
