@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+- The agent is told what you decided (#21). A need can have options and a default: the option that needs no work, for example "keep" or "leave it as it is". The agent sets them: `add --option keep --option drop --default keep`.
+  - **Done** records the default as the need's choice. **Choose an option...** (VS Code) or `done KEY --option drop` records another. In VS Code, a need with options and no default asks for one.
+  - **Delay** records the default for now, until the need comes back or you act on it.
+  - Dismiss and Archive record no option. A need brought back to the list tells the agent that the earlier answer no longer stands. When the agent was not told yet, nothing is told.
+  - Each of these changes waits for the agent of the need's session. The Claude Code and Codex hooks print it on the agent's next prompt (UserPromptSubmit) or when its session starts again (SessionStart), and both tools add that text to the agent's context. A change the agent makes itself is not told back to it. That covers `add --folder`, and in Claude Code (which gives each session `$WAITING_ON_YOU_SESSION`) any change from its own session. A Codex agent is told about its other changes too (`done`, `dismiss`, `delay`, `move`, ...), since Codex gives no session id.
+  - The agent keeps what it was told: when the user changes a need again before the agent hears of it, and then brings it back to the list, the agent is still told that the earlier answer no longer stands. A note given with a move (`move --note`, `move-session --note`, the form's Note) goes to the agent. A need moved within Done keeps the option the user picked, and Undo puts the earlier choice back as it was. `decisions` with a session guessed from the folder only shows the decisions; they stay pending.
+  - New commands: `decisions` (what this session's agent has not been told yet; `--peek` leaves them untold) and `show KEY` (one need, with its options and choice).
+  - VS Code: a need shows its default (`default: keep`), its tooltip and preview list the options and the choice, and a session row in the list shows "N to tell the agent". The notice after Done, Choose or a move has **Tell the agent now**, which opens the session with your answer typed in (Codex: its resume command is copied). The form to Done has an **Option** row, and the form to Delayed says which default applies for now. **Add session to folder...** with Done asks for the option of each need that has no default.
+- Store format 1.3 (`docs/SPEC.md`): `options`, `default` and `choice` on a need; `signals/<session>/<need>.json`; a shown session's `decisions`. Older stores need no change.
+
 ## 0.3.0
 
 - Put a need or a whole session in a folder through one form (#8). VS Code: **Add to folder...** on a need (Delay and Archive open the same form) and **Add session to folder...** on a session. The form lists Save, the folder, the folder's own fields (`*` when required) and the basic values: note, priority, due date and, for a need, its "depends on" and "related to" links. Pick a row to change it; Save says what is missing.

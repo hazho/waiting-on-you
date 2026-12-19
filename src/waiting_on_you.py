@@ -15,6 +15,7 @@ Store layout (docs/SPEC.md has the full format)::
     items/open/<id>.json      one per open need
     items/resolved/<id>.json  resolved needs are moved here; nothing is deleted
     session-folders/<id>.json the folder a whole session is in (written by `move-session`, never by hooks)
+    signals/<session>/<id>.json what the user did with a need, for its session's agent (the hooks tell it)
     bin/waiting_on_you.py     the copy of this file that the hooks run
     INBOX.md                  `md` writes it (a view, not the store)
     hook-errors.log           one line per hook error (a hook never fails a session)
@@ -39,7 +40,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 NAME = "Waiting On You"
 KINDS = ("decision", "approval", "answer", "action", "review")
@@ -76,6 +77,13 @@ MAX_RELATIVE_DAYS = 36500
 MAX_MESSAGE = 4000
 MAX_PROMPT = 1000
 MAX_TITLE = 200
+MAX_OPTION = 120
+MAX_OPTIONS = 12
+# The agent tools add the stdout of these hook events to the agent's context: the hook tells the agent there.
+TELL_EVENTS = ("SessionStart", "UserPromptSubmit")
+MAX_TOLD = 15  # signals in one hook message; the rest wait for the next one
+MAX_TOLD_CHARS = 4000  # under Claude Code's 10,000 characters and Codex's ~2,500 tokens for hook output
+MAX_TOLD_LINE = 1000  # one need's line in that message
 IDLE_HOURS = 12
 STALE_PERMISSION_SECONDS = 5
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
@@ -497,13 +505,19 @@ def find_item(home: Path, ref: str, status: str = "open", project: str | None = 
 def add_item(home: Path, *, kind: str, title: str, detail: str = "", refs=(), key: str | None = None,
              session: str | None = None, project: str | None = None, by: str | None = None,
              cwd: str | None = None, folder: str | None = None, values: dict | None = None,
-             depends_on=(), related_to=(), due: str | None = None, priority: str | None = None) -> tuple[dict, bool]:
-    """Add a need, or update the open need with the same key. Returns (item, created)."""
+             depends_on=(), related_to=(), due: str | None = None, priority: str | None = None,
+             options=None, default: str | None = None) -> tuple[dict, bool]:
+    """Add a need, or update the open need with the same key. Returns (item, created).
+
+    options: the answers the user can choose from (given: they replace the need's options). default: the
+    option that applies when the user marks the need done without choosing (added to the options if missing)."""
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}")
     if priority and priority not in PRIORITIES:
         raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
     due = parse_date(due) if due else None
+    options = clean_options(options) if options else None
+    default = clean_option(default) if default else ""
     title = " ".join((title or "").split())[:MAX_TITLE]
     if not title:
         raise ValueError("title is empty")
@@ -538,11 +552,16 @@ def add_item(home: Path, *, kind: str, title: str, detail: str = "", refs=(), ke
             existing["priority"] = priority
         for name, extra in (("depends_on", depends_on), ("related_to", related_to)):
             existing[name] = list(dict.fromkeys(list(existing.get(name) or []) + list(extra)))
+        if options is not None or default:  # an old default stays only while it is still an option
+            kept = item_default(existing)
+            opts = options if options is not None else item_options(existing)
+            existing["options"], existing["default"] = with_default(opts, default or (kept if kept in opts else ""))
         existing.setdefault("history", []).append({"at": now, "what": f"updated by {by or 'agent'}"})
         write_json(item_path(home, "open", existing["id"]), existing)
         if folder:
-            existing = move_item(home, existing["id"], folder, values, by=by)
+            existing = move_item(home, existing["id"], folder, values, by=by, own=True)
         return existing, False
+    options, default = with_default(options or [], default)
     item = {
         "id": time.strftime("%Y%m%d", time.gmtime()) + "-" + secrets.token_hex(3),
         "key": key or "",
@@ -563,29 +582,38 @@ def add_item(home: Path, *, kind: str, title: str, detail: str = "", refs=(), ke
         "related_to": list(dict.fromkeys(related_to)),
         "due": due or "",
         "priority": priority or "normal",
+        "options": options,
+        "default": default,
         "history": [{"at": now, "what": f"added by {by or 'agent'}"}],
     }
     write_json(item_path(home, "open", item["id"]), item)
-    if folder:
-        item = move_item(home, item["id"], folder, values, by=by)
+    if folder:  # the agent put it there itself: its signal is written as told
+        item = move_item(home, item["id"], folder, values, by=by, own=True)
     return item, True
 
 
 def resolve_item(home: Path, ref: str, status: str = "done", note: str = "", by: str | None = None,
-                 project: str | None = None) -> dict:
-    """Move an open need to resolved/ with a status ('done' or 'dismissed') and a note."""
+                 project: str | None = None, option: str | None = None) -> dict:
+    """Move an open need to resolved/ with a status ('done' or 'dismissed') and a note. Done records the
+    option chosen (option), else the need's default; its session's agent is told (signals/)."""
     item = find_item(home, ref, "open", project)
     if not item:
         raise LookupError(f"no open item with id or key {ref!r}")
+    check_option(item, option, status == "done")
+    folders_by_id = {f["id"]: f for f in load_folders(load_config(home))}
+    before = item_place(item, folders_by_id)
     now = utc_now()
     item.update({"status": status, "note": note or "", "resolved": now, "updated": now, "resolved_by": by or "agent",
                  "folder": RESOLVED_FOLDER.get(status, "archived")})
-    item.setdefault("history", []).append({"at": now, "what": f"{status} by {by or 'agent'}" + (f": {note}" if note else "")})
+    words = set_choice(item, folders_by_id, option, by, now)
+    item.setdefault("history", []).append({"at": now, "what": f"{status} by {by or 'agent'}" + (f" ({words})" if words else "")
+                                           + (f": {note}" if note else "")})
     src = item_path(home, "open", item["id"])
     write_json(src, item)
     dst = item_path(home, "resolved", item["id"])
     dst.parent.mkdir(parents=True, exist_ok=True)
     replace_file(src, dst)
+    signal_agent(home, item, before, folders_by_id, by, now, note=note or "")
     return item
 
 
@@ -593,14 +621,18 @@ def reopen_item(home: Path, ref: str, by: str | None = None) -> dict:
     item = find_item(home, ref, "resolved")
     if not item:
         raise LookupError(f"no resolved item with id or key {ref!r}")
+    folders_by_id = {f["id"]: f for f in load_folders(load_config(home))}
+    before = item_place(item, folders_by_id)
     now = utc_now()
     item.update({"status": "open", "updated": now, "folder": ""})
     item.pop("resolved", None)
+    set_choice(item, folders_by_id, None, by, now)
     item.setdefault("history", []).append({"at": now, "what": f"reopened by {by or 'agent'}"})
     src = item_path(home, "resolved", item["id"])
     write_json(src, item)
     dst = item_path(home, "open", item["id"])
     replace_file(src, dst)
+    signal_agent(home, item, before, folders_by_id, by, now)
     return item
 
 
@@ -727,14 +759,23 @@ def find_any_item(home: Path, ref: str, project: str | None = None):
 
 
 def move_item(home: Path, ref: str, folder_ref: str | None, values: dict | None = None, by: str | None = None,
-              project: str | None = None, today: str | None = None) -> dict:
+              project: str | None = None, today: str | None = None, option: str | None = None,
+              note: str | None = None, own: bool = False, keep: bool = True) -> dict:
     """Put a need in a folder ('inbox' takes it out of every folder). Done and Archived resolve it;
-    any other folder keeps it open. Its values for each folder are kept under fields[<folder id>]."""
+    any other folder keeps it open. Its values for each folder are kept under fields[<folder id>].
+    Done records the option chosen (option), else the need's default; Delayed records the default for now.
+    A need already done that moves to Done again with no option keeps its picked option (keep=False: it gets
+    its default, as an Undo that puts back a default choice needs).
+    note: a note given with the move (it becomes the need's note, and goes to the agent with the signal).
+    own=True: the agent of the need's session made the move itself (`add --folder`), so it is not told back."""
     item, where = find_any_item(home, ref, project)
     folders = load_folders(load_config(home))
+    folders_by_id = {f["id"]: f for f in folders}
     folder = None if (folder_ref or INBOX).strip().lower() == INBOX else find_folder(folders, folder_ref)
     if folder_ref and folder_ref.strip().lower() != INBOX and folder is None:
         raise LookupError(f"no folder {folder_ref!r} (see: waiting-on-you folder list)")
+    check_option(item, option, (folder or {}).get("resolves") == "done")
+    before = item_place(item, folders_by_id)
     now = utc_now()
     if folder:
         stored = item.setdefault("fields", {})
@@ -751,7 +792,13 @@ def move_item(home: Path, ref: str, folder_ref: str | None, values: dict | None 
         item["status"] = "open"
         item.pop("resolved", None)
         target = "open"
-    shown = ", ".join(f"{k}={v}" for k, v in (item["fields"].get(folder["id"], {}) if folder else {}).items() if v != "")
+    if note is not None:
+        item["note"] = str(note)
+    here = item["fields"].get(folder["id"], {}) if folder else {}
+    said = str(note) if note else str(here.get("note") or here.get("reason") or "")  # this move's note, for the agent
+    shown = ", ".join(f"{k}={v}" for k, v in here.items() if v != "")
+    words = set_choice(item, folders_by_id, option, by, now, keep=keep and before == "done")
+    shown = "; ".join(x for x in (shown, words) if x)
     item["updated"] = now
     item.setdefault("history", []).append(
         {"at": now, "what": f"moved to {folder['name'] if folder else 'Inbox'} by {by or 'agent'}" + (f" ({shown})" if shown else "")})
@@ -761,6 +808,7 @@ def move_item(home: Path, ref: str, folder_ref: str | None, values: dict | None 
         dst = item_path(home, target, item["id"])
         dst.parent.mkdir(parents=True, exist_ok=True)
         replace_file(src, dst)
+    signal_agent(home, item, before, folders_by_id, by, now, note=said, own=own)
     return item
 
 
@@ -810,6 +858,252 @@ def edit_item(home: Path, ref: str, due: str | None = None, priority: str | None
     return item
 
 
+# ---------------------------------------------------------------- options, choices, signals to the agent
+
+def clean_option(text) -> str:
+    """One option: one line, at most MAX_OPTION characters."""
+    return " ".join(str(text).split())[:MAX_OPTION]
+
+
+def clean_options(values) -> list:
+    """A need's options as given (CLI): one line each, without repeats, at most MAX_OPTIONS."""
+    out = []
+    for v in values or []:
+        text = clean_option(v)
+        if text and text not in out:
+            out.append(text)
+    if len(out) > MAX_OPTIONS:
+        raise ValueError(f"at most {MAX_OPTIONS} options")
+    return out
+
+
+def with_default(options: list, default: str) -> tuple[list, str]:
+    """A need's options and default: a default that is not one of the options is added to them."""
+    out = list(options)
+    if default and default not in out:
+        if len(out) >= MAX_OPTIONS:
+            raise ValueError(f"at most {MAX_OPTIONS} options")
+        out.append(default)
+    return out, default or ""
+
+
+def item_options(item: dict) -> list:
+    """The options a need offers, in order. Entries that are not text (a hand edit) are skipped."""
+    raw = item.get("options")
+    out = []
+    for x in raw if isinstance(raw, list) else []:
+        if isinstance(x, str) and x and x not in out:
+            out.append(x)
+    return out
+
+
+def item_default(item: dict) -> str:
+    """The option that applies when the user marks the need done without choosing; '' when it has none."""
+    d = item.get("default")
+    return d if isinstance(d, str) and d and d in item_options(item) else ""
+
+
+def check_option(item: dict, option: str | None, done: bool) -> None:
+    """An option is chosen only when a need is done, and only one of its own options (checked before any write)."""
+    if option is None:
+        return
+    if not done:
+        raise ValueError("an option is chosen only when a need is done")
+    if option not in item_options(item):
+        raise ValueError(f"not an option of this need: {option!r} (its options: {', '.join(item_options(item)) or 'none'})")
+
+
+def item_place(item: dict, folders_by_id: dict) -> str:
+    """Where a need stands for its agent: open, delayed (in a folder with an 'until' date), done, dismissed or archived."""
+    status = item.get("status") or "open"
+    if status != "open":
+        return status if status in ("done", "dismissed") else "archived"
+    folder = folders_by_id.get(folder_of(item))
+    return "delayed" if folder and folder.get("until") else "open"
+
+
+def folder_until(item: dict, folders_by_id: dict) -> str:
+    """The date a need in an 'until' folder (Delayed) comes back; '' when none."""
+    fid = folder_of(item)
+    folder = folders_by_id.get(fid) or {}
+    values = (item.get("fields") or {}).get(fid)
+    return str(values.get(folder["until"]) or "") if folder.get("until") and isinstance(values, dict) else ""
+
+
+def set_choice(item: dict, folders_by_id: dict, option: str | None, by: str | None, now: str,
+               keep: bool = False) -> str:
+    """The need's `choice` for where it stands now: done with the option picked ('picked'), else with its default
+    ('default'); delayed with its default for now ('for-now', until the folder's date). Anywhere else, or with no
+    default, it has none. keep: the need was done before this move (a move within Done), so a picked choice stays
+    as it is when no option is given, while it is still one of its options. Returns a few words for the history
+    ('' when it has none)."""
+    place = item_place(item, folders_by_id)
+    default = item_default(item)
+    prev = item.get("choice")
+    if keep and place == "done" and option is None and isinstance(prev, dict) and prev.get("how") == "picked" \
+            and prev.get("option") in item_options(item):
+        return choice_words(prev)
+    choice = None
+    if place == "done" and (option or default):
+        choice = {"option": option or default, "how": "picked" if option else "default"}
+    elif place == "delayed" and default:
+        choice = {"option": default, "how": "for-now", "until": folder_until(item, folders_by_id)}
+    if choice is None:
+        item.pop("choice", None)
+        return ""
+    choice.update({"at": now, "by": by or "agent"})
+    item["choice"] = choice
+    return choice_words(choice)
+
+
+def choice_words(choice) -> str:
+    """A choice in a few words: 'option "drop", chosen', 'option "keep", the default', 'option "keep" for now, the default'."""
+    if not isinstance(choice, dict) or not choice.get("option"):
+        return ""
+    how = {"picked": "chosen", "for-now": "the default"}.get(choice.get("how"), "the default")
+    return f'option "{choice["option"]}"' + (" for now" if choice.get("how") == "for-now" else "") + f", {how}"
+
+
+def writer_is_agent(item: dict) -> bool:
+    """Whether this process runs in the need's own session ($WAITING_ON_YOU_SESSION): its agent made the change."""
+    env = os.environ.get("WAITING_ON_YOU_SESSION") or ""
+    return bool(env) and safe_name(env) == safe_name(item.get("session") or "")
+
+
+def signal_path(home: Path, sid: str, item_id: str) -> Path:
+    return home / "signals" / safe_name(sid) / f"{safe_name(item_id)}.json"
+
+
+def signal_known(old) -> str:
+    """What the agent of a need last knew from its signal file: the event it was last told, or made itself ('' when
+    none, or when it last knew that the need is back in the list). A pending signal keeps it in `known`."""
+    if not isinstance(old, dict):
+        return ""
+    if old.get("told"):
+        event = old.get("event")
+        return event if isinstance(event, str) and event != "reopened" else ""
+    known = old.get("known")
+    return known if isinstance(known, str) else ""
+
+
+def signal_agent(home: Path, item: dict, before: str, folders_by_id: dict, by: str | None, now: str,
+                 note: str = "", own: bool = False) -> dict | None:
+    """Write the signal that tells the need's session agent what happened to the need: done, dismissed, archived,
+    delayed, or back in the list (reopened). One file per need holds the latest; it is `pending` until a hook (or
+    `decisions`) tells the agent, and `known` keeps what the agent last knew meanwhile. A change the agent made itself
+    (own, or $WAITING_ON_YOU_SESSION) is written as told. A need back in the list is told only when the agent knew
+    something else about it; else its untold signal is withdrawn. note: the note given with this change.
+    Returns the signal written, or None."""
+    sid = item.get("session") or ""
+    after = item_place(item, folders_by_id)
+    if not sid or before == after == "open":
+        return None
+    path = signal_path(home, sid, item["id"])
+    old = read_json(path)
+    old = old if isinstance(old, dict) else None
+    mine = own or writer_is_agent(item)
+    known = signal_known(old)
+    signal = {"session": sid, "item": item["id"], "key": item.get("key") or "", "title": item.get("title") or ""}
+    if after == "open":
+        if not known:
+            if old is None:
+                return None  # its agent never heard of a change to this need: nothing to take back
+            signal.update({"event": "reopened", "pending": False, "told": "", "known": ""})  # withdrawn
+        else:
+            signal.update({"event": "reopened", "was": known, "pending": not mine, "told": now if mine else "",
+                           "known": known})
+    else:
+        signal.update({"event": after, "pending": not mine, "told": now if mine else "", "known": known})
+        if isinstance(item.get("choice"), dict):
+            signal["choice"] = item["choice"]
+        if after == "delayed":
+            signal["until"] = folder_until(item, folders_by_id)
+        if note:
+            signal["note"] = str(note)[:300]
+    signal.update({"by": by or "agent", "at": now})
+    write_json(path, signal)
+    return signal
+
+
+def pending_signals(home: Path, sid: str) -> list:
+    """The signals a session's agent has not been told yet, oldest first."""
+    found = [s for s in read_dir(home / "signals" / safe_name(sid)) if s.get("pending") is True]
+    found.sort(key=lambda s: str(s.get("at") or ""))
+    return found
+
+
+def signal_line(sig: dict) -> str:
+    """One line for the agent about one need (at most MAX_TOLD_LINE characters)."""
+    ref = str(sig.get("key") or sig.get("item") or "?")[:MAX_OPTION]
+    event = sig.get("event") or ""
+    choice = sig.get("choice") if isinstance(sig.get("choice"), dict) else {}
+    opt = choice.get("option") or ""
+    if event == "done":
+        what = "done"
+        if opt and choice.get("how") == "picked":
+            what += f'. The user chose "{opt}"'
+        elif opt:
+            what += f'. The user marked it done without choosing, so the default "{opt}" applies'
+    elif event == "delayed":
+        what = f"delayed until {sig.get('until') or 'later'}"
+        what += (f'. For now (until then, or until the user acts on it) the default "{opt}" applies' if opt
+                 else ". Not now: it comes back to the user on that date")
+    elif event == "dismissed":
+        what = "dismissed: no longer needed; do nothing more about it"
+    elif event == "archived":
+        what = "archived: put away; do nothing more about it"
+    elif event == "reopened":
+        what = ("back in the user's list" + (f'; what you knew before ("{sig["was"]}") no longer stands' if sig.get("was") else "")
+                + "; wait for the user")
+    else:
+        what = str(event or "changed")
+    note = f' Note: "{str(sig["note"])[:300]}"' if sig.get("note") else ""
+    return f'- "{str(sig.get("title") or "?")[:MAX_TITLE]}" ({ref}): {what}.{note}'[:MAX_TOLD_LINE]
+
+
+def tell_text(signals: list, limit: int | None = None, max_chars: int | None = None) -> tuple[str, list]:
+    """The message for an agent, and the signals in it (with a limit, the rest wait for the next message;
+    max_chars keeps room for the line that says how many)."""
+    head = f"{NAME}: the user acted on needs you recorded (`waiting-on-you show KEY` shows one):"
+    lines, shown, size = [head], [], len(head)
+    room = (max_chars - 80) if max_chars else None
+    for sig in signals:
+        line = signal_line(sig)
+        if (limit and len(shown) >= limit) or (room and shown and size + len(line) + 1 > room):
+            break
+        lines.append(line)
+        shown.append(sig)
+        size += len(line) + 1
+    if len(signals) > len(shown):
+        lines.append(f"({len(signals) - len(shown)} more: run `waiting-on-you decisions`.)")
+    return "\n".join(lines), shown
+
+
+def mark_told(home: Path, signals: list, now: str | None = None) -> None:
+    """Mark signals as told, unless a newer signal for the same need replaced one meanwhile."""
+    now = now or utc_now()
+    for sig in signals:
+        path = signal_path(home, str(sig.get("session") or ""), str(sig.get("item") or ""))
+        cur = read_json(path)
+        if isinstance(cur, dict) and cur.get("pending") is True and cur.get("at") == sig.get("at") \
+                and cur.get("event") == sig.get("event"):
+            cur.update({"pending": False, "told": now})
+            write_json(path, cur)
+
+
+def tell_agent(home: Path, sid: str, out) -> int:
+    """Print a session's pending signals for its agent and mark them told. The hook calls it on SessionStart and
+    UserPromptSubmit: Claude Code and Codex add that output to the agent's context. Returns how many were told."""
+    signals = pending_signals(home, sid)
+    if not signals:
+        return 0
+    text, shown = tell_text(signals, MAX_TOLD, MAX_TOLD_CHARS)
+    out.write(text + "\n")
+    out.flush()
+    mark_told(home, shown)
+    return len(shown)
+
+
 # ---------------------------------------------------------------- session folders
 
 def session_folder_path(home: Path, sid: str) -> Path:
@@ -850,9 +1144,10 @@ def session_folder_state(record: dict | None, folders_by_id: dict, today: str):
 
 def move_session(home: Path, session_ref: str, folder_ref: str | None, values: dict | None = None,
                  note: str | None = None, priority: str | None = None, due: str | None = None,
-                 by: str | None = None, today: str | None = None) -> tuple[dict, list]:
+                 by: str | None = None, today: str | None = None, picks: dict | None = None) -> tuple[dict, list]:
     """Put a whole session in a folder: every open need of it moves there (with the same values, priority,
-    due date and note), and the session itself is recorded in session-folders/. 'inbox' takes it out."""
+    due date and note), and the session itself is recorded in session-folders/. 'inbox' takes it out.
+    picks: need id -> the option chosen for it, when the folder is Done (checked before anything is written)."""
     sid = find_session(home, session_ref)["id"]
     folders = load_folders(load_config(home))
     to_inbox = (folder_ref or INBOX).strip().lower() == INBOX
@@ -872,13 +1167,17 @@ def move_session(home: Path, session_ref: str, folder_ref: str | None, values: d
     if folder:  # checks the values once, before anything is written; every need then gets the same values
         current = record["fields"].get(folder["id"])
         shared = record["fields"][folder["id"]] = apply_fields(folder, current if isinstance(current, dict) else None, values, today)
+    needs = [it for it in load_items(home, "open") if it.get("session") == sid]
+    picks = picks or {}
+    for it in needs:
+        check_option(it, picks.get(it["id"]), (folder or {}).get("resolves") == "done")
     moved = []
-    for it in load_items(home, "open"):
-        if it.get("session") == sid:
-            move_item(home, it["id"], folder["id"] if folder else INBOX, shared, by=by, today=today)
-            if note is not None or priority or due is not None:
-                edit_item(home, it["id"], due=due, priority=priority or None, note=note, by=by)
-            moved.append(it["id"])
+    for it in needs:
+        move_item(home, it["id"], folder["id"] if folder else INBOX, shared, by=by, today=today,
+                  option=picks.get(it["id"]), note=note)
+        if priority or due is not None:
+            edit_item(home, it["id"], due=due, priority=priority or None, by=by)
+        moved.append(it["id"])
     now = utc_now()
     record.update({"session": sid, "folder": folder["id"] if folder else "", "updated": now})
     if note is not None:
@@ -1039,6 +1338,7 @@ def build_view(home: Path, show_all: bool = False, project_filter: str | None = 
     that does not count (Delayed until its date, for example) stays out. Needs are ordered by priority.
     A whole session put in a folder (move_session) is out of the list while idle, unless the folder counts;
     when it comes back from an 'until' folder (Delayed) it shows again, however long it has been idle.
+    A shown session carries the number of decisions its agent has not been told yet ("decisions").
     """
     cfg = load_config(home)
     sessions = load_sessions(home)
@@ -1081,14 +1381,14 @@ def build_view(home: Path, show_all: bool = False, project_filter: str | None = 
         record = session_folders.get(sid) or {}
         entry["sessions"].append({"session": s, "state": state, "items": sorted(its, key=item_order),
                                   "folder": record.get("folder") if record.get("folder") in folders_by_id else "",
-                                  "back": back})
+                                  "back": back, "decisions": len(pending_signals(home, sid))})
         entry["count"] += len(its) + (1 if state == "permission" else 0)
     for it in by_session.get("", []):
         entry = project_entry(it.get("project") or "?")
         orphan = next((x for x in entry["sessions"] if x["session"].get("id") == ""), None)
         if orphan is None:
             orphan = {"session": {"id": "", "label": "no session", "title": "", "project": entry["name"]},
-                      "state": "none", "items": []}
+                      "state": "none", "items": [], "decisions": 0}
             entry["sessions"].append(orphan)
         orphan["items"].append(it)
         orphan["items"].sort(key=item_order)
@@ -1125,7 +1425,7 @@ def summarize(view: dict) -> dict:
     return {"count": view["count"], "projects": [
         {"name": p["name"], "count": p["count"], "reminders": [r["id"] for r in p.get("reminders", [])], "sessions": [
             {"id": e["session"].get("id", ""), "state": e["state"], "items": [i.get("id") for i in e["items"]],
-             "folder": e.get("folder") or "", "back": bool(e.get("back"))}
+             "folder": e.get("folder") or "", "back": bool(e.get("back")), "decisions": e.get("decisions", 0)}
             for e in p["sessions"]]}
         for p in view["projects"]],
         "folders": {f["id"]: [f["count"], f["back"], f.get("sessions", 0)] for f in view.get("folders", [])}}
@@ -1142,7 +1442,9 @@ def session_heading(entry: dict, now: float) -> str:
     text = {"permission": "PERMISSION", "waiting": "idle", "working": "working", "closed": "closed"}.get(state, state)
     extra = f" {s.get('permission', '')}" if state == "permission" else ""
     mark = f"  ({'back from ' if entry.get('back') else ''}{entry['folder']})" if entry.get("folder") else ""
-    return f"{name}  [{text} {age_text(s.get('since'), now)}]{extra}{mark}"
+    n = entry.get("decisions") or 0
+    told = f"  ({n} to tell the agent)" if n else ""
+    return f"{name}  [{text} {age_text(s.get('since'), now)}]{extra}{mark}{told}"
 
 
 def render_text(view: dict) -> str:
@@ -1184,7 +1486,15 @@ def item_marks(item: dict, view: dict) -> str:
         marks.append(f"due {item['due']}" + (" OVERDUE" if flags.get("overdue") else ""))
     if flags.get("blocked_by"):
         marks.append("blocked by " + ", ".join(flags["blocked_by"]))
+    if item_options(item):
+        marks.append(options_text(item))
     return ("  · " + " · ".join(marks)) if marks else ""
+
+
+def options_text(item: dict) -> str:
+    """A need's options, its default marked: 'options: keep (default) / drop'."""
+    default = item_default(item)
+    return "options: " + " / ".join(o + (" (default)" if o == default else "") for o in item_options(item))
 
 
 def render_markdown(view: dict, cfg: dict) -> str:
@@ -1205,7 +1515,8 @@ def render_markdown(view: dict, cfg: dict) -> str:
                     url = resolve_link(r, conf)
                     refs.append(f"[{r}]({url})" if url else r)
                 ref_text = f" ({', '.join(refs)})" if refs else ""
-                out.append(f"- [ ] **{it.get('kind')}** {it.get('title')}{ref_text} `{it.get('key') or it.get('id')}`")
+                opts = f" · {options_text(it)}" if item_options(it) else ""
+                out.append(f"- [ ] **{it.get('kind')}** {it.get('title')}{ref_text} `{it.get('key') or it.get('id')}`{opts}")
             out.append("")
     return "\n".join(out)
 
@@ -1360,7 +1671,9 @@ def cmd_hook(args, home: Path) -> int:
         raw = args.payload if args.payload else sys.stdin.buffer.read().decode("utf-8", errors="replace")
         payload = json.loads(raw) if raw.strip() else {}
         if isinstance(payload, dict):
-            handle_hook(payload, home, tool=args.tool)
+            session = handle_hook(payload, home, tool=args.tool)
+            if session and payload.get("hook_event_name") in TELL_EVENTS:
+                tell_agent(home, session["id"], sys.stdout)  # printed text goes into the agent's context
     except Exception as exc:  # a hook must never fail or block a session
         log_hook_error(home, exc)
     return 0
@@ -1399,16 +1712,76 @@ def cmd_add(args, home: Path) -> int:
                              refs=args.ref or [], key=args.key, session=args.session, project=args.project,
                              by=args.by, folder=args.folder, values=parse_sets(args.set),
                              depends_on=args.depends_on or [], related_to=args.related_to or [],
-                             due=args.due, priority=args.priority)
+                             due=args.due, priority=args.priority, options=args.option, default=args.default)
     print(f"{'added' if created else 'updated'} {item['id']}" + (f" (key {item['key']})" if item.get("key") else "")
-          + f" in {item['project']}" + (f", session {item['session'][:8]}" if item.get("session") else ", no session"))
+          + f" in {item['project']}" + (f", session {item['session'][:8]}" if item.get("session") else ", no session")
+          + (f"; {options_text(item)}" if item_options(item) else ""))
     return 0
 
 
 def cmd_resolve(args, home: Path, status: str) -> int:
+    option = getattr(args, "option", None)
+    if option is not None:  # every need must offer it: checked before any need is written
+        for ref in args.ref:
+            item = find_item(home, ref, "open", args.project)
+            if not item:
+                raise LookupError(f"no open item with id or key {ref!r}")
+            check_option(item, option, status == "done")
     for ref in args.ref:
-        item = resolve_item(home, ref, status=status, note=args.note or "", by=args.by, project=args.project)
-        print(f"{status} {item['id']}: {item['title']}")
+        item = resolve_item(home, ref, status=status, note=args.note or "", by=args.by, project=args.project,
+                            option=getattr(args, "option", None))
+        words = choice_words(item.get("choice"))
+        print(f"{status} {item['id']}: {item['title']}" + (f" ({words})" if words else ""))
+    return 0
+
+
+def cmd_show(args, home: Path) -> int:
+    """One need: where it stands, its options, the choice, the note, the last lines of its history."""
+    item, where = find_any_item(home, args.ref, args.project)
+    if args.json:
+        print(json.dumps(item, ensure_ascii=False, indent=1))
+        return 0
+    folders_by_id = {f["id"]: f for f in load_folders(load_config(home))}
+    place = item_place(item, folders_by_id)
+    folder = folders_by_id.get(folder_of(item))
+    lines = [f"{item.get('title')}  <{item.get('key') or item.get('id')}>",
+             f"  {item.get('kind')} · {item.get('status') or 'open'}" + (f" · in {folder['name']}" if folder else "")
+             + (f" until {folder_until(item, folders_by_id)}" if place == "delayed" else "")
+             + f" · {item.get('project')}" + (f" · session {item['session'][:8]}" if item.get("session") else "")]
+    if item_options(item):
+        lines.append(f"  {options_text(item)}")
+    words = choice_words(item.get("choice"))
+    if words:
+        lines.append(f"  choice: {words}")
+    if item.get("note"):
+        lines.append(f"  note: {item['note']}")
+    for h in (item.get("history") or [])[-5:]:
+        if isinstance(h, dict):
+            lines.append(f"  {h.get('at', '?')}  {h.get('what', '')}")
+    print("\n".join(lines))
+    return 0
+
+
+def cmd_decisions(args, home: Path) -> int:
+    """What the user did with this session's needs that its agent has not been told yet; then they count as told.
+    A session guessed from the folder (no --session, no $WAITING_ON_YOU_SESSION) is only peeked at: the guess can
+    name another agent's session, whose hook must still tell it."""
+    given = args.session or os.environ.get("WAITING_ON_YOU_SESSION")
+    ref = given or guess_session(home, os.getcwd())
+    if not ref:
+        raise LookupError("no session found; pass --session")
+    sid = find_session(home, ref)["id"]
+    if not given and not args.json:
+        print(f"(session {sid[:8]}, guessed from this folder: shown, not counted as told; pass --session {sid[:8]} to count them)")
+    signals = pending_signals(home, sid)
+    if args.json:
+        print(json.dumps(signals, ensure_ascii=False, indent=1))
+    elif signals:
+        print(tell_text(signals)[0])
+    else:
+        print(f"{NAME}: nothing new from the user for session {sid[:8]}.")
+    if signals and given and not args.peek:
+        mark_told(home, signals)
     return 0
 
 
@@ -1427,12 +1800,12 @@ def cmd_move(args, home: Path) -> int:
     due = getattr(args, "due", None)
     if due is not None:  # checked before any need is written
         due = "none" if due.strip().lower() in ("", "none") else parse_date(due)
-    for ref in args.ref:
-        item = move_item(home, ref, args.folder, values, by=args.by, project=args.project)
-        if getattr(args, "note", None) is not None or getattr(args, "priority", None) or due is not None:
-            item = edit_item(home, item["id"], due=due, priority=getattr(args, "priority", None),
-                             note=getattr(args, "note", None), by=args.by)
-        print(f"{item['id']} -> {item.get('folder') or 'inbox'}: {item['title']}")
+    for ref in args.ref:  # the note goes with the move, so the agent's signal carries it
+        item = move_item(home, ref, args.folder, values, by=args.by, project=args.project, note=getattr(args, "note", None))
+        if getattr(args, "priority", None) or due is not None:
+            item = edit_item(home, item["id"], due=due, priority=getattr(args, "priority", None), by=args.by)
+        words = choice_words(item.get("choice"))
+        print(f"{item['id']} -> {item.get('folder') or 'inbox'}: {item['title']}" + (f" ({words})" if words else ""))
     return 0
 
 
@@ -1505,8 +1878,9 @@ def print_folder(home: Path, ref: str) -> int:
     for it in items:
         values = ((it.get("fields") or {}).get(folder["id"]) or {})
         shown = ", ".join(f"{k}={v}" for k, v in values.items() if v != "")
+        words = choice_words(it.get("choice"))
         print(f"  [{it.get('kind')}] {it.get('title')}  <{it.get('key') or it.get('id')}>  {it.get('project')}"
-              + (f"  · {shown}" if shown else ""))
+              + (f"  · {shown}" if shown else "") + (f"  · {words}" if words else ""))
     return 0
 
 
@@ -1530,9 +1904,10 @@ def cmd_count(args, home: Path) -> int:
 
 def store_signature(home: Path) -> tuple:
     sig = []
-    for sub in ("config.json", "sessions", "items/open", "session-folders"):
+    for sub in ("config.json", "sessions", "items/open", "session-folders", "signals"):
         p = home / sub
-        files = [p] if p.is_file() else (sorted(p.glob("*.json")) if p.is_dir() else [])
+        pattern = "*/*.json" if sub == "signals" else "*.json"
+        files = [p] if p.is_file() else (sorted(p.glob(pattern)) if p.is_dir() else [])
         for f in files:
             try:
                 sig.append((str(f), f.stat().st_mtime_ns))
@@ -1703,14 +2078,30 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--related-to", action="append", metavar="ID|KEY", help="a related need; repeatable")
     a.add_argument("--due", help="due date: YYYY-MM-DD, today, tomorrow, 3d, 2w")
     a.add_argument("--priority", choices=PRIORITIES)
+    a.add_argument("--option", action="append", metavar="TEXT",
+                   help="an answer the user can choose; repeatable (given: they replace the need's options)")
+    a.add_argument("--default", metavar="TEXT",
+                   help="the option that applies when the user marks the need done without choosing (or delays it)")
 
     for name, helptext in (("done", "mark needs done (moved to resolved/)"),
                            ("dismiss", "mark needs dismissed: no longer needed (moved to resolved/)")):
         d = sub.add_parser(name, help=helptext)
         d.add_argument("ref", nargs="+", help="item id or key")
         d.add_argument("--note", help="how it was resolved, e.g. 'yes, go on'")
+        if name == "done":
+            d.add_argument("--option", metavar="TEXT", help="the option chosen (default: the need's default)")
         d.add_argument("--project", help="limit key lookup to this project")
         d.add_argument("--by", help="who resolves it (default: agent)")
+
+    sh = sub.add_parser("show", help="one need: where it stands, its options and the choice made")
+    sh.add_argument("ref", help="item id or key")
+    sh.add_argument("--project")
+    sh.add_argument("--json", action="store_true")
+
+    de = sub.add_parser("decisions", help="what the user did with this session's needs since its agent was last told")
+    de.add_argument("--session", help="session id (default: $WAITING_ON_YOU_SESSION, else a guess from the folder)")
+    de.add_argument("--peek", action="store_true", help="show them, but do not count them as told")
+    de.add_argument("--json", action="store_true")
 
     r = sub.add_parser("reopen", help="move a resolved need back to open")
     r.add_argument("ref", help="item id or key")
@@ -1840,6 +2231,7 @@ def main(argv=None) -> int:
         "add": cmd_add, "reopen": cmd_reopen, "list": cmd_list, "watch": cmd_watch, "count": cmd_count,
         "open": cmd_open, "md": cmd_md, "label": cmd_label, "project": cmd_project, "setup": cmd_setup,
         "doctor": cmd_doctor, "move": cmd_move, "move-session": cmd_move_session, "link": cmd_link, "edit": cmd_edit, "folder": cmd_folder,
+        "show": cmd_show, "decisions": cmd_decisions,
         "delay": lambda a, h: cmd_move(argparse.Namespace(**vars(a), folder="delayed", set=None), h),
         "archive": lambda a, h: cmd_move(argparse.Namespace(**vars(a), folder="archived", set=None, to=None), h),
     }

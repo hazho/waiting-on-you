@@ -4,6 +4,7 @@ Usage: python tests/parity_fixture.py DIR   (writes DIR/store/... and DIR/expect
 The JavaScript test (vscode/test/model.test.js) builds its own view from DIR/store and compares.
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import waiting_on_you as woy  # noqa: E402
 
 
 def write(base: Path) -> dict:
+    os.environ.pop("WAITING_ON_YOU_SESSION", None)  # the changes below are the user's: their signals wait for the agent
     home = base / "store"
     work = base / "work"
     (work / "alpha" / "wt-1").mkdir(parents=True, exist_ok=True)
@@ -45,7 +47,11 @@ def write(base: Path) -> dict:
     need("Back today", folder="delayed", values={"delayed_to": "2000-01-01", "reason": "was waiting"})
     need("Parts", folder="vendor")
     need("Maybe", folder="someday")
-    woy.move_item(home, need("Finished")["id"], "done", {"note": "ok"})
+    woy.move_item(home, need("Finished")["id"], "done", {"note": "ok"})  # a signal for a-busy's agent
+    pick = need("Drop the old table?", options=["keep", "drop"], default="keep")
+    woy.resolve_item(home, pick["id"], "done", by="you")  # done with the default: a signal
+    hold = need("Ship today?", options=["wait", "ship"], default="wait")
+    woy.move_item(home, hold["id"], "delayed", {"delayed_to": "2999-01-01"}, by="you")  # the default for now: a signal
     woy.move_session(home, "a-idle", "delayed", {"delayed_to": "2999-01-01"})  # idle and delayed: hidden
     woy.move_session(home, "b-old", "delayed", {"delayed_to": "2000-01-01"})   # idle for long, but back: shown
     expected = woy.summarize(woy.build_view(home))

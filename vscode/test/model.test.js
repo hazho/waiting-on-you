@@ -256,6 +256,112 @@ test('project docs reminder', () => {
   assert.strictEqual(fs.readFileSync(path.join(home, 'config.json'), 'utf8'), '{"projects": [],}');
 });
 
+test('options with a default; Done and Delayed record a choice; the agent is told', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-'));
+  const now = m.isoNow();
+  const put = (rel, obj) => { fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true }); fs.writeFileSync(path.join(home, rel), JSON.stringify(obj)); };
+  const sig = (id) => m.readSignal(home, 's1', id);
+  delete process.env.WAITING_ON_YOU_SESSION;
+  put('sessions/s1.json', { id: 's1', project: 'P', root: '/p', cwd: '/p', label: 'main', state: 'waiting', since: now, updated: now });
+  const need = (id, extra = {}) => put(`items/open/${id}.json`, {
+    id, key: `k-${id}`, title: id, kind: 'decision', status: 'open', session: 's1', project: 'P', created: now, history: [],
+    options: ['keep', 'drop'], default: 'keep', ...extra,
+  });
+  for (const id of ['a', 'b', 'e']) need(id);
+  need('c', { default: '' });
+  // a hand edit: entries that are not text are skipped, a default that is not an option is none
+  assert.deepStrictEqual(m.itemOptions({ options: ['x', 3, null, 'x', ''] }), ['x']);
+  assert.strictEqual(m.itemDefault({ options: ['x'], default: 'y' }), '');
+  // checked before anything is written
+  assert.throws(() => m.resolveItem(home, 'a', 'done', '', 'you', 'rename'), /not an option/);
+  assert.throws(() => m.resolveItem(home, 'a', 'dismissed', '', 'you', 'keep'), /only when a need is done/);
+  assert.throws(() => m.moveToFolder(home, 'a', 'archived', {}, 'you', undefined, { option: 'keep' }), /only when a need is done/);
+  assert.ok(fs.existsSync(path.join(home, 'items', 'open', 'a.json')));
+  assert.strictEqual(sig('a'), null);
+  // Done records the default; the signal waits for the agent
+  const a = m.resolveItem(home, 'a', 'done', '');
+  assert.deepStrictEqual([a.choice.option, a.choice.how, a.choice.by], ['keep', 'default', 'you']);
+  assert.match(a.history[a.history.length - 1].what, /^done by you \(option "keep", the default\)$/);
+  assert.deepStrictEqual([sig('a').event, sig('a').pending, sig('a').told, sig('a').choice.option], ['done', true, '', 'keep']);
+  // an option picked (the form's way), and a need with no default
+  const b = m.moveToFolder(home, 'b', 'done', {}, 'you', undefined, { option: 'drop' });
+  assert.deepStrictEqual([b.choice.option, b.choice.how], ['drop', 'picked']);
+  assert.strictEqual(m.resolveItem(home, 'c', 'done', 'n').choice, undefined);
+  let view = m.buildView(home);
+  assert.strictEqual(view.projects[0].sessions[0].decisions, 3);
+  assert.strictEqual(m.summarize(view).projects[0].sessions[0].decisions, 3);
+  assert.deepStrictEqual(m.pendingSignals(home, 's1').map((x) => x.item).sort(), ['a', 'b', 'c']);
+  // Delayed records the default for now
+  const e = m.moveToFolder(home, 'e', 'delayed', { delayed_to: '2999-01-01', reason: 'later' });
+  assert.deepStrictEqual([e.choice.option, e.choice.how, e.choice.until], ['keep', 'for-now', '2999-01-01']);
+  assert.deepStrictEqual([sig('e').event, sig('e').until, sig('e').note, sig('e').pending], ['delayed', '2999-01-01', 'later', true]);
+  // taken back before the agent was told: withdrawn
+  assert.strictEqual(m.moveToFolder(home, 'e', 'inbox', {}).choice, undefined);
+  assert.deepStrictEqual([sig('e').event, sig('e').pending, sig('e').told], ['reopened', false, '']);
+  // reopened after the agent was told: it is told the earlier answer no longer stands
+  put('signals/s1/a.json', { ...sig('a'), pending: false, told: now });
+  assert.strictEqual(m.reopenItem(home, 'a').choice, undefined);
+  assert.deepStrictEqual([sig('a').event, sig('a').was, sig('a').pending], ['reopened', 'done', true]);
+  // a need with no session has no agent to tell; the session's own agent needs no signal
+  put('items/open/f.json', { id: 'f', title: 'f', status: 'open', session: '', project: 'P', created: now, history: [] });
+  m.resolveItem(home, 'f', 'done', '');
+  assert.deepStrictEqual(fs.readdirSync(path.join(home, 'signals')), ['s1']);
+  need('g');
+  process.env.WAITING_ON_YOU_SESSION = 's1';
+  try { m.resolveItem(home, 'g', 'done', ''); } finally { delete process.env.WAITING_ON_YOU_SESSION; }
+  assert.deepStrictEqual([sig('g').event, sig('g').pending, Boolean(sig('g').told)], ['done', false, true], 'its own change: written as told');
+  m.reopenItem(home, 'g');
+  assert.deepStrictEqual([sig('g').event, sig('g').was, sig('g').pending], ['reopened', 'done', true], 'then the user brings it back: told');
+  assert.strictEqual(m.choiceWords({ option: 'keep', how: 'for-now' }), 'option "keep" for now, the default');
+});
+
+test('what the agent knew survives an untold signal; a pick and a note go with the move', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-'));
+  const now = m.isoNow();
+  const put = (rel, obj) => { fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true }); fs.writeFileSync(path.join(home, rel), JSON.stringify(obj)); };
+  const sig = (id) => m.readSignal(home, 's1', id);
+  const told = (id) => put(`signals/s1/${id}.json`, { ...sig(id), pending: false, told: now });
+  delete process.env.WAITING_ON_YOU_SESSION;
+  put('sessions/s1.json', { id: 's1', project: 'P', root: '/p', cwd: '/p', label: 'main', state: 'waiting', since: now, updated: now });
+  const need = (id, extra = {}) => put(`items/open/${id}.json`, {
+    id, key: `k-${id}`, title: id, kind: 'decision', status: 'open', session: 's1', project: 'P', created: now, history: [],
+    options: ['keep', 'drop'], default: 'keep', ...extra,
+  });
+  need('a');
+  m.resolveItem(home, 'a', 'done', '');
+  told('a'); // the agent knows: done, "keep"
+  m.reopenItem(home, 'a');
+  m.resolveItem(home, 'a', 'done', '', 'you', 'drop'); // pending done overwrites the pending reopened
+  assert.strictEqual(sig('a').known, 'done');
+  m.moveToFolder(home, 'a', 'inbox', {}); // Undo
+  assert.deepStrictEqual([sig('a').event, sig('a').was, sig('a').pending], ['reopened', 'done', true]);
+  // a picked option stays while the need stays done; a note given with the move reaches the signal
+  need('b');
+  m.resolveItem(home, 'b', 'done', '', 'you', 'drop');
+  const b = m.moveToFolder(home, 'b', 'done', { note: 'and the backups' });
+  assert.deepStrictEqual([b.choice.option, b.choice.how, sig('b').note], ['drop', 'picked', 'and the backups']);
+  m.moveToFolder(home, 'b', 'inbox', {});
+  m.moveToFolder(home, 'b', 'archived', {}, 'you', undefined, { note: 'a copy of #12' });
+  assert.deepStrictEqual([sig('b').event, sig('b').note, m.readJson(path.join(home, 'items', 'resolved', 'b.json')).note], ['archived', 'a copy of #12', 'a copy of #12']);
+  // a whole session to Done: an option per need, checked before anything is written; the note goes with each move
+  need('c', { default: '', options: ['x', 'y'] });
+  need('d');
+  assert.throws(() => m.moveSessionToFolder(home, 's1', 'done', {}, { picks: { c: 'keep' } }), /not an option/);
+  assert.ok(fs.existsSync(path.join(home, 'items', 'open', 'd.json')), 'nothing was written');
+  m.moveSessionToFolder(home, 's1', 'done', {}, { picks: { c: 'y' }, note: 'all set' });
+  const c = m.readJson(path.join(home, 'items', 'resolved', 'c.json'));
+  const d = m.readJson(path.join(home, 'items', 'resolved', 'd.json'));
+  assert.deepStrictEqual([c.choice.option, c.choice.how, d.choice.how, sig('d').note], ['y', 'picked', 'default', 'all set']);
+  // a pick stays only within Done: a stale pick on an open need (an older writer keeps it) gives the default;
+  // keep: false (an Undo that puts back a default choice) gives the default within Done too
+  const pick = (it) => [it.choice.option, it.choice.how];
+  need('e', { choice: { option: 'drop', how: 'picked' } });
+  assert.deepStrictEqual(pick(m.resolveItem(home, 'e', 'done', '')), ['keep', 'default']);
+  m.moveToFolder(home, 'e', 'done', {}, 'you', undefined, { option: 'drop' });
+  assert.deepStrictEqual(pick(m.moveToFolder(home, 'e', 'done', {})), ['drop', 'picked']);
+  assert.deepStrictEqual(pick(m.moveToFolder(home, 'e', 'done', {}, 'you', undefined, { keep: false })), ['keep', 'default']);
+});
+
 test('same view as the Python side', { skip: !process.env.PARITY_DIR && 'PARITY_DIR not set' }, () => {
   const dir = process.env.PARITY_DIR;
   const expected = JSON.parse(fs.readFileSync(path.join(dir, 'expected.json'), 'utf8'));

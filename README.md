@@ -29,10 +29,11 @@ Status bar, every window:   (bell) 4 waiting
 
 ## How it knows
 
-Two feeders fill one store (`~/.waiting-on-you`):
+Two feeders fill one store (`~/.waiting-on-you`), and the hook carries your answers back:
 
 1. **Hooks, with no work by the agent.** Claude Code and Codex call the hook at each session event. It records the session's state (working, idle, waiting on a permission prompt, closed), its first prompt as a title, and its last message.
 2. **Explicit needs, from the agent.** When an agent needs something only you can give, it runs `waiting-on-you add`. The need stays until you or the agent mark it done, across turns and sessions.
+3. **Your answers, back to the agent.** A need can have options and a default: the option that needs no work, for example "keep". When you mark the need **Done**, the default applies. When you **Delay** it, the default applies for now. **Choose an option** picks another. The hook gives what you did to the agent with your next prompt in that session, so you do not have to type it.
 
 **What counts as waiting on you:** open needs, and sessions on a permission prompt. A session that only ended its turn shows as idle for 12 hours, but does not count.
 
@@ -63,6 +64,8 @@ It adds one hook command to each event in `~/.claude/settings.json` (Claude Code
 
 The hooks run a copy of the core at `~/.waiting-on-you/bin/waiting_on_you.py`. A hook always exits 0 and never blocks a session; errors go to `~/.waiting-on-you/hook-errors.log`. `waiting-on-you doctor` checks the setup.
 
+On SessionStart and UserPromptSubmit, the hook also prints what you did with the session's needs since its agent was last told (for example `"Drop the old table?" (drop-orders-v1): done. The user marked it done without choosing, so the default "keep" applies.`). Claude Code and Codex add that text to the agent's context. Other events print nothing.
+
 ## Tell your agent
 
 Paste this into your `CLAUDE.md` or `AGENTS.md` (also in [docs/AGENTS-snippet.md](docs/AGENTS-snippet.md)):
@@ -79,6 +82,17 @@ a key or a login, a review), record it, then go on with other work:
 Use the same --key to update it later. When the user answers, or it is no
 longer needed: `waiting-on-you done <key> --note "<the answer>"`
 (or `waiting-on-you dismiss <key>`).
+
+When the user must choose, give the options, and as --default the one that
+needs no work (for example "keep" or "leave it as it is"):
+
+    waiting-on-you add --kind decision --title "Drop the old orders_v1 table?" \
+      --key drop-orders-v1 --option keep --option drop --default keep
+
+Marking the need done without choosing means the default. Delaying it means the
+default for now. What the user did comes to you in a "Waiting On You:" message
+with your next prompt. To check sooner: `waiting-on-you decisions` (this
+session) or `waiting-on-you show <key>`. Do not act on a need that is still open.
 ```
 
 The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` knows which session asks. Without it, `add` takes the most likely open session in the same folder.
@@ -90,8 +104,10 @@ The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` know
 | `list [--all] [--json]` | the tree: projects, sessions, needs |
 | `watch [--bell]` | the same tree, redrawn when something changes |
 | `count` | the number waiting on you (for a prompt or a status bar) |
-| `add --kind K --title T [--key] [--ref] [--detail]` | add a need, or update the open one with the same key |
-| `done KEY [--note]` / `dismiss KEY` / `reopen KEY` | resolve a need, or bring it back |
+| `add --kind K --title T [--key] [--ref] [--detail] [--option O]... [--default O]` | add a need, or update the open one with the same key; `--option` (repeatable) gives the answers to choose from, `--default` the one that applies when the need is marked done without a choice |
+| `done KEY [--note] [--option O]` / `dismiss KEY` / `reopen KEY` | resolve a need (with an option, or its default), or bring it back |
+| `show KEY [--json]` | one need: where it stands, its options and the choice made |
+| `decisions [--session S] [--peek] [--json]` | what the user did with this session's needs since its agent was last told. Then they count as told, except with `--peek`, or when the session was only guessed from the folder |
 | `delay KEY --to DATE [--reason]` | put a need away until a date (`2026-12-20`, `tomorrow`, `3d`, `2w`); it comes back by itself |
 | `archive KEY [--reason]` / `move KEY FOLDER [--set K=V] [--note] [--priority] [--due]` | put a need in a folder (`inbox` takes it out) |
 | `move-session SESSION FOLDER [--set K=V] [--note] [--priority] [--due]` | put a whole session in a folder, with all its open needs (`inbox` takes it out) |
@@ -105,7 +121,7 @@ The Claude Code hook gives each session `$WAITING_ON_YOU_SESSION`, so `add` know
 | `setup claude-code\|codex [--remove] [--dry-run]` | connect an agent tool |
 | `doctor` | check the store, the hook script and each tool's hooks |
 
-In VS Code: click a session to read its last message; the open icon opens it in Claude Code; **Reply** opens it with "Re ..." typed in; **Done**, **Dismiss** and **Undo** on each need. Codex sessions get their `codex resume` command copied. **Reply** on a need with no session offers a new chat in its project's folder with "Re ..." typed in (when that folder is not open in this window, the text is copied and the folder can be opened in a new window), or attaches the need to one of the project's sessions. A project row has **Start a chat in this project**.
+In VS Code: click a session to read its last message; the open icon opens it in Claude Code; **Reply** opens it with "Re ..." typed in; **Done**, **Dismiss** and **Undo** on each need. A need with options shows its default (`default: keep`). **Done** records the default, and **Choose an option...** records another (a need with no default asks for one). The notice after it has **Tell the agent now**, which opens the session with your answer typed in. Otherwise the agent is told on its next prompt, and until then the session's row, while it is in the list, shows "1 to tell the agent". **Add session to folder...** with Done asks for the option of each need that has no default. Codex sessions get their `codex resume` command copied. **Reply** on a need with no session offers a new chat in its project's folder with "Re ..." typed in (when that folder is not open in this window, the text is copied and the folder can be opened in a new window), or attaches the need to one of the project's sessions. A project row has **Start a chat in this project**.
 
 A chat resumed in another folder (after you moved a project, for example) moves to that folder's project when it starts again. Its needs keep their project.
 
@@ -115,8 +131,8 @@ Sort needs into folders. Three are built in:
 
 | Folder | Fields | What it does |
 |---|---|---|
-| **Delayed** | Delayed to (date, required), Reason | The need leaves the list and the count, and comes back by itself on its date |
-| **Done** | Note | The need is resolved |
+| **Delayed** | Delayed to (date, required), Reason | The need leaves the list and the count, and comes back by itself on its date. Its default applies for now |
+| **Done** | Note | The need is resolved, with its default (or the option you chose) |
 | **Archived** | Reason | The need is kept, out of sight |
 
 Add your own with a name, a colour, an icon and the fields you need (text, date, number or a choice):

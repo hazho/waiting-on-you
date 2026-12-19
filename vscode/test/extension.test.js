@@ -52,7 +52,7 @@ const vscode = {
   },
   workspace: {
     getConfiguration: () => ({ get: (k) => settings[k] }),
-    registerTextDocumentContentProvider: () => disposable,
+    registerTextDocumentContentProvider: (scheme, p) => { trees.previews = p; return disposable; },
     onDidChangeConfiguration: () => disposable,
     workspaceFolders: [],
   },
@@ -80,6 +80,7 @@ function walk(provider, node, depth = 0) {
 test('the extension activates and draws every view', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'woy-ext-'));
   process.env.WAITING_ON_YOU_HOME = home;
+  process.env.WAITING_ON_YOU_SESSION = 's1'; // as if VS Code was started from an agent's shell: activate() clears it
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const write = (rel, obj) => { fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true }); fs.writeFileSync(path.join(home, rel), JSON.stringify(obj)); };
   write('config.json', { version: 1, projects: [{ name: 'Shop', root: '/w/shop', docs: { Plans: 'plans/*.md' } }],
@@ -98,6 +99,7 @@ test('the extension activates and draws every view', async () => {
   const context = { subscriptions: [], extensionPath: path.join(__dirname, '..'),
     globalState: { get: (k) => memento.get(k), update: (k, v) => { memento.set(k, v); return Promise.resolve(); } } };
   ext.activate(context);
+  assert.strictEqual(process.env.WAITING_ON_YOU_SESSION, undefined, 'the extension acts for the user, never as an agent');
   try {
     for (const layout of ['projects/sessions/needs', 'projects/needs', 'needs']) {
       settings.layout = layout;
@@ -222,6 +224,98 @@ test('the extension activates and draws every view', async () => {
       assert.match(s3.treeItem.description, /back from Delayed/);
     }
     settings.layout = 'projects/sessions/needs';
+
+    // Needs with options (#21): the row shows the default; Done records it, and its agent is told.
+    const decision = (id, key, title, options, def) => write(`items/open/${id}.json`, {
+      id, key, project: 'Shop', session: 's1', kind: 'decision', title, options, default: def, created: now, updated: now, status: 'open', history: [],
+    });
+    decision('i7', 'drop-table', 'Drop the table?', ['keep', 'drop'], 'keep');
+    decision('i8', 'port', 'Which port?', ['8080', '9090'], '');
+    decision('i9', 'ship', 'Ship today?', ['wait', 'ship'], 'wait');
+    decision('i10', 'old-api', 'Remove the old API?', ['keep', 'remove'], 'keep');
+    await commands['waitingOnYou.refresh']();
+    assert.match(needRow('i7').treeItem.description, /default: keep/);
+    assert.strictEqual(needRow('i7').treeItem.contextValue, 'item-options');
+    assert.match(needRow('i8').treeItem.description, /2 options/);
+    answers.info.push((text, buttons) => {
+      assert.match(text, /done: Drop the table\? \(option "keep", the default\)\. Its agent is told on its next prompt/);
+      assert.deepStrictEqual(buttons, ['Undo', 'Tell the agent now']);
+      return undefined;
+    });
+    await commands['waitingOnYou.done'](needRow('i7'));
+    assert.strictEqual(read('items/resolved/i7.json').choice.how, 'default');
+    assert.strictEqual(read('signals/s1/i7.json').pending, true);
+    assert.match(sessionRow().treeItem.description, /1 to tell the agent/);
+    // Done on a need with no default asks for its option; "Tell the agent now" opens its session with the answer typed in.
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: '/w/shop' } }];
+    answers.pick.push((items) => { assert.deepStrictEqual(items.map((x) => x.label), ['8080', '9090']); return items[1]; });
+    answers.info.push((text, buttons) => buttons[1]);
+    executed.length = 0;
+    await commands['waitingOnYou.done'](needRow('i8'));
+    const i8 = read('items/resolved/i8.json');
+    assert.deepStrictEqual([i8.choice.option, i8.choice.how], ['9090', 'picked']);
+    assert.deepStrictEqual(executed[0], ['claude-vscode.editor.open', 's1', 'Re "Which port?" (port): I chose "9090".']);
+    vscode.workspace.workspaceFolders = [];
+    // Delay a need with a default: the form says the default applies for now. Then choose another one from Folders.
+    let delayRows = null;
+    answers.pick.push((items) => { delayRows = items; return row('field:delayed_to')(items); }, row('save'));
+    answers.input.push(() => '2999-01-01');
+    await commands['waitingOnYou.delay'](needRow('i9'));
+    assert.match(delayRows[0].description, /for now: wait \(the default\)/);
+    assert.deepStrictEqual([read('items/open/i9.json').choice.how, read('signals/s1/i9.json').event], ['for-now', 'delayed']);
+    const delayedRow = walk(trees['waitingOnYou.folders']).find((r) => r.kind === 'item' && r.it.id === 'i9');
+    assert.strictEqual(delayedRow.treeItem.contextValue, 'fitem-options');
+    assert.match(delayedRow.treeItem.description, /option "wait" for now, the default/);
+    answers.pick.push((items) => items.find((x) => x.option === 'ship'));
+    await commands['waitingOnYou.choose'](delayedRow);
+    const i9 = read('items/resolved/i9.json');
+    assert.deepStrictEqual([i9.choice.option, i9.choice.how], ['ship', 'picked']);
+    // The form to Done has an Option row.
+    let doneRows = null;
+    answers.pick.push(row('done'), (items) => { doneRows = items; return row('option')(items); }, (items) => items.find((x) => x.option === 'remove'), row('save'));
+    await commands['waitingOnYou.moveToFolder'](needRow('i10'));
+    assert.match(doneRows.find((x) => x.id === 'option').description, /keep \(the default\)/);
+    const i10 = read('items/resolved/i10.json');
+    assert.deepStrictEqual([i10.choice.option, i10.choice.how], ['remove', 'picked']);
+    assert.ok(commands['waitingOnYou.choose'], 'waitingOnYou.choose is registered');
+    // The previews show the options, the choice, and what waits to be told to the agent.
+    const preview = (type, id) => trees.previews.provideTextDocumentContent(vscode.Uri.parse(`waiting-on-you:/${type}/${id}.md`));
+    const i7md = preview('item', 'i7');
+    assert.match(i7md, /\*\*Options:\*\* \*\*keep\*\* \(default\) · drop/);
+    assert.match(i7md, /\*\*Choice:\*\* option "keep", the default/);
+    assert.match(i7md, /Its agent is told on its next prompt: done\./);
+    assert.match(preview('session', 's1'), /## To tell the agent \(4\)/);
+    // Restore a need whose option was picked, then Undo: the picked option comes back, not the default.
+    const doneRow = walk(trees['waitingOnYou.folders']).find((r) => r.kind === 'item' && r.it.id === 'i8');
+    assert.strictEqual(doneRow.treeItem.contextValue, 'fitem-resolved');
+    answers.info.push((text, buttons) => { assert.match(text, /moved to Inbox/); return buttons[0]; });
+    await commands['waitingOnYou.restore'](doneRow);
+    const undone8 = read('items/resolved/i8.json');
+    assert.deepStrictEqual([undone8.choice.option, undone8.choice.how], ['9090', 'picked']);
+    // A whole session to Done: a need with options and no default asks for its option.
+    decision('i11', 'theme', 'Which theme?', ['light', 'dark'], '');
+    decision('i12', 'cache', 'Keep the cache?', ['keep', 'clear'], 'keep');
+    for (const id of ['i11', 'i12']) write(`items/open/${id}.json`, { ...read(`items/open/${id}.json`), project: 'Blog', session: 's3' });
+    await commands['waitingOnYou.refresh']();
+    const s3row = walk(trees['waitingOnYou.needs']).find((r) => r.kind === 'session' && r.e.session.id === 's3');
+    answers.pick.push(row('done'), row('save'), (items) => { assert.deepStrictEqual(items.map((x) => x.label), ['light', 'dark']); return items[1]; });
+    await commands['waitingOnYou.sessionToFolder'](s3row);
+    const i11 = read('items/resolved/i11.json');
+    const i12 = read('items/resolved/i12.json');
+    assert.deepStrictEqual([i11.choice.option, i11.choice.how, i12.choice.option, i12.choice.how], ['dark', 'picked', 'keep', 'default']);
+    // A move within Done: the form's Option row starts at the pick; Undo puts the earlier choice back as it was.
+    const doneItemRow = (id) => walk(trees['waitingOnYou.folders']).find((r) => r.kind === 'item' && r.it.id === id);
+    let withinRows = null;
+    answers.pick.push(row('archived'), row('folder'), row('done'), (items) => { withinRows = items; return row('save')(items); });
+    await commands['waitingOnYou.moveToFolder'](doneItemRow('i8'));
+    assert.strictEqual(withinRows.find((x) => x.id === 'option').description, '9090', 'the Option row starts at the pick');
+    const kept8 = read('items/resolved/i8.json');
+    assert.deepStrictEqual([kept8.choice.option, kept8.choice.how], ['9090', 'picked']);
+    answers.pick.push(row('archived'), row('folder'), row('done'), row('option'), (items) => items.find((x) => x.option === 'drop'), row('save'));
+    answers.info.push((text, buttons) => { assert.match(text, /moved to Done: Drop the table\? \(option "drop", chosen\)/); return buttons[0]; });
+    await commands['waitingOnYou.moveToFolder'](doneItemRow('i7'));
+    const back7 = read('items/resolved/i7.json');
+    assert.deepStrictEqual([back7.choice.option, back7.choice.how], ['keep', 'default'], 'Undo put back the default choice');
     assert.deepStrictEqual(answers, { pick: [], input: [], info: [] }, 'every prepared answer was used');
     assert.deepStrictEqual(errors, [], 'no error was shown');
   } finally {

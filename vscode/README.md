@@ -31,6 +31,7 @@ Status bar, every window:   (bell) 4 waiting
 - **A badge and "N waiting" in the status bar** of every window. A notice in the focused window for each new need or permission prompt.
 - **Click a session** to read its last message. **Open** it in Claude Code (Codex: its `codex resume` command is copied). **Reply** opens the session with "Re ..." typed in; a need with no session gets a new chat in its project's folder, or is attached to one of the project's sessions.
 - **Done, Dismiss, Undo** on each need. Nothing is deleted.
+- **Your answer goes back to the agent.** An agent can give a need options and a default, the option that needs no work (for example "keep"). **Done** records the default, **Choose an option...** records another, and **Delay** keeps the default for now. The agent is told with your next prompt in that session, or at once with **Tell the agent now**.
 - **Folders:** Delayed (comes back on its date), Done, Archived, and your own folders with a colour and fields. Priorities, due dates, and "depends on" and "related to" links between needs.
 - **Add to folder, one form:** right-click a need (**Add to folder...**, Delay, Archive) or a whole session (**Add session to folder...**: all its open needs go with it). Pick a row to set the folder's own fields and the note, priority, due date and links, then Save.
 - **Folders (categories)** and **Project Docs** have their own sections. Project Docs shows the newest plans, reports or notes of each project; a project with none set up gets a tip row to ask the agent or set them up yourself.
